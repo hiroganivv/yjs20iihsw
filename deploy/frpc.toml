@@ -1,0 +1,53 @@
+# frpc 模板：由 GitHub Actions 在运行时按 Secrets 生成 /tmp/frpc.toml（见 deploy-app.yml
+# 的「Render frpc.toml」步骤），本文件只作为拓扑说明与本地手工排查用。
+#
+# 拓扑：Web 入口走 Cloudflare Tunnel（cloudflared 在 runner 内），frp 只承担
+#       「OOB 回连端口」——监听器由 app 在 runner 本地起，经 frps 映射到公网同端口。
+#       代理池面板同样走 Cloudflare Tunnel，不占 frp 端口。
+#
+# 本地手工验证：
+#   export FRP_SERVER_ADDR=... FRP_SERVER_PORT=... FRP_TOKEN=... OOB_PORTS=61135,61134
+#   frpc -c deploy/frpc.toml
+
+serverAddr = "{{ .Envs.FRP_SERVER_ADDR }}"
+serverPort = {{ .Envs.FRP_SERVER_PORT }}
+loginFailExit = false
+
+log.to = "/tmp/frpc.log"
+log.level = "info"
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+transport.poolCount = 4
+transport.heartbeatInterval = 15
+transport.heartbeatTimeout = 45
+
+# OOB 回连：每个端口一段，端口号本地与远端一致，方便直接写进回连载荷。
+[[proxies]]
+name = "ruoyi-oob-61135"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 61135
+remotePort = 61135
+
+[[proxies]]
+name = "ruoyi-oob-61134"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 61134
+remotePort = 61134
+
+[[proxies]]
+name = "ruoyi-oob-61133"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 61133
+remotePort = 61133
+
+[[proxies]]
+name = "ruoyi-oob-61132"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 61132
+remotePort = 61132

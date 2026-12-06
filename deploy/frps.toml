@@ -1,0 +1,23 @@
+# frps 服务端模板（部署在公网 VPS 上，不在 runner 内运行）。
+# 本文件只作参考：真实实例的 bindPort / token 由 VPS 上的 systemd 服务加载，
+# 与仓库里的 Secrets 必须一致（FRP_BIND_PORT / FRP_TOKEN）。
+#
+# 启动：frps -c /etc/frp/frps.toml
+
+bindPort = {{ .Envs.FRP_BIND_PORT }}
+
+log.to = "/var/log/frps.log"
+log.level = "info"
+log.maxDays = 7
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+# 空数组 = 不限制；若只想放行 OOB 段，写成 [61132, 61133, 61134, 61135]
+allowPorts = []
+
+# 管理面板只监听本机，避免把 frps 后台暴露到公网
+webServer.addr = "127.0.0.1"
+webServer.port = 7500
+webServer.user = "admin"
+webServer.password = "CHANGE_ME"

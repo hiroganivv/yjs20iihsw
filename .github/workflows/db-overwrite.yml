@@ -1,0 +1,219 @@
+name: db-overwrite
+
+# 把数据库 A 的内容**完全覆盖**到数据库 B。
+#
+# 与 db-migrate.yml 的区别：那个用 --clean --if-exists，只清掉「dump 里有的对象」，
+# B 里多出来的表会残留。这里先把 B 的 public schema 整个 drop 掉再 restore，
+# 结束后 A / B 逐表行数必须一致，否则 workflow 判失败。
+#
+# 源库：secret DB_A_DSN，未设置时退回 EXTERNAL_PG_DSN（当前线上库）
+# 目标库：secret DB_B_DSN
+#
+# 三重防手滑：
+#   1) confirm 必须手输 OVERWRITE
+#   2) target_dbname 必须和 DB_B_DSN 里的库名一致
+#   3) 源/目标的 host+port+dbname 完全相同则拒绝执行（防止自己覆盖自己）
+#
+# 本仓库是 public，运行日志公开可见：DSN、主机名、口令全部 ::add-mask::，
+# 第三方工具报错统一过 scrub 正则，不打印任何连接信息。
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_dbname:
+        description: "目标库名（必须与 DB_B_DSN 中的库名一致）"
+        required: true
+        type: string
+      create_target:
+        description: "目标库不存在时自动创建（需该角色有 CREATEDB）"
+        required: false
+        type: boolean
+        default: true
+      confirm:
+        description: '输入 OVERWRITE 作为二次确认'
+        required: true
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-overwrite
+  cancel-in-progress: false
+
+jobs:
+  overwrite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SRC_DSN: ${{ secrets.DB_A_DSN || secrets.EXTERNAL_PG_DSN }}
+      DST_DSN: ${{ secrets.DB_B_DSN }}
+
+    steps:
+      - name: Validate configuration
+        run: |
+          set -uo pipefail
+          [ -n "${SRC_DSN:-}" ] || { echo "::error::缺少 DB_A_DSN（或 EXTERNAL_PG_DSN）"; exit 1; }
+          [ -n "${DST_DSN:-}" ] || { echo "::error::缺少 DB_B_DSN"; exit 1; }
+          [ "${{ inputs.confirm }}" = "OVERWRITE" ] || { echo "::error::confirm 必须输入 OVERWRITE"; exit 1; }
+
+          # 解析三个字段，不碰口令、不打印
+          parse_ds() { python3 -c 'import os,sys;from urllib.parse import urlparse;u=urlparse(os.environ[sys.argv[1]]);print(u.hostname or "",u.port or 5432,u.path.lstrip("/"))' "$1"; }
+          read -r s_host s_port s_db <<< "$(parse_ds SRC_DSN)"
+          read -r d_host d_port d_db <<< "$(parse_ds DST_DSN)"
+          [ -n "${s_host}" ] && [ -n "${s_db}" ] || { echo "::error::DB_A_DSN 无法解析"; exit 1; }
+          [ -n "${d_host}" ] && [ -n "${d_db}" ] || { echo "::error::DB_B_DSN 无法解析"; exit 1; }
+
+          if [ "${s_host}:${s_port}:${s_db}" = "${d_host}:${d_port}:${d_db}" ]; then
+            echo "::error::源库与目标库是同一个（host+port+dbname 相同），拒绝执行"
+            exit 1
+          fi
+          if [ "${d_db}" != "${{ inputs.target_dbname }}" ]; then
+            echo "::error::target_dbname 与 DB_B_DSN 里的库名不一致，拒绝执行"
+            exit 1
+          fi
+          if [ "${d_db}" = "postgres" ]; then
+            echo "::error::目标不能是 postgres 维护库（应用启动时会把 76 张表建进去）"
+            exit 1
+          fi
+          if [ "${s_db}" = "postgres" ]; then
+            echo "::warning::源库是 postgres 维护库，数据可以读，但不建议长期把应用表放这里"
+          fi
+
+          # 注册掩码：整串 + 主机名 + 端口 + 裸口令
+          for v in SRC_DSN DST_DSN; do
+            val="${!v}"
+            echo "::add-mask::${val}"
+            python3 -c 'import os,sys;from urllib.parse import urlparse;u=urlparse(os.environ[sys.argv[1]]);[print("::add-mask::"+p) for p in (u.hostname,u.password,str(u.port or ""),u.path.lstrip("/")) if p]' "$v"
+          done
+          echo "✓ 校验通过（源/目标库名已脱敏，不回显）"
+
+      - name: Install PostgreSQL 16 client
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-16
+          psql --version
+
+      - name: Preflight A and B
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          for pair in "源库:${SRC_DSN}" "目标库:${DST_DSN}"; do
+            name="${pair%%:*}"; dsn="${pair#*:}"
+            out=$(psql "$dsn" -Atc "select current_setting('server_version')" 2>&1) || {
+              echo "::error::${name}连接失败"; echo "$out" | scrub | tail -5; exit 1; }
+            echo "${name} 连接正常（版本号不回显）"
+          done
+          # 目标库要能建表；后面 DROP/CREATE SCHEMA 也需要 owner 权限
+          probe="ruoyi_overwrite_probe_$(date +%s)"
+          out=$(psql "$DST_DSN" -v ON_ERROR_STOP=1 -Atc \
+            "CREATE TABLE ${probe}(x int); DROP TABLE ${probe}; SELECT 'WRITE_OK';" 2>&1) || true
+          if ! echo "$out" | grep -q WRITE_OK; then
+            echo "::error::目标库不可写，请执行 GRANT ALL ON SCHEMA public TO <user>;"
+            echo "$out" | scrub | tail -5
+            exit 1
+          fi
+          echo "✓ 目标库可写"
+
+      - name: Create target database if missing
+        if: inputs.create_target
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          # 用同一套凭据连维护库 /postgres，库不存在则建
+          ADMIN_DSN=$(python3 -c 'import os;from urllib.parse import urlparse,urlunparse;u=urlparse(os.environ["DST_DSN"]);print(urlunparse(u._replace(path="/postgres",query="",fragment="")))')
+          if ! out=$(psql "$ADMIN_DSN" -Atc "select 1 from pg_database where datname='${{ inputs.target_dbname }}'" 2>&1); then
+            echo "::error::连不到目标维护库"; echo "$out" | scrub | tail -5; exit 1
+          fi
+          if [ -z "${out}" ]; then
+            echo "目标库不存在，创建中"
+            if ! out=$(psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -Atc \
+                 "CREATE DATABASE \"${{ inputs.target_dbname }}\"" 2>&1); then
+              echo "::error::建库失败（角色可能没有 CREATEDB）"; echo "$out" | scrub | tail -5; exit 1
+            fi
+            echo "✓ 目标库已创建"
+          else
+            echo "目标库已存在，将整库覆盖"
+          fi
+          unset ADMIN_DSN
+
+      - name: Dump source database
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          if ! pg_dump --no-owner --no-acl --format=custom \
+                 --file=/tmp/source.dump "$SRC_DSN" 2>/tmp/dump.err; then
+            echo "::error::pg_dump 失败"; scrub < /tmp/dump.err | tail -20; exit 1
+          fi
+          echo "✓ dump 完成"
+          pg_restore --list /tmp/source.dump | grep -c "TABLE DATA" | awk '{print "含数据的表:", $1}'
+
+      - name: Wipe target public schema
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          # 完全覆盖的关键：不是 --clean，而是把 B 的 public 整个删掉重建
+          if ! out=$(psql "$DST_DSN" -v ON_ERROR_STOP=1 -c \
+               "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO current_user;" 2>&1); then
+            echo "::error::清空目标库失败"; echo "$out" | scrub | tail -20; exit 1
+          fi
+          echo "✓ 目标库 public schema 已清空"
+
+      - name: Restore into target database
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          if ! pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
+                 --dbname="$DST_DSN" /tmp/source.dump 2>/tmp/restore.err; then
+            echo "::error::pg_restore 失败"; scrub < /tmp/restore.err | tail -25; exit 1
+          fi
+          echo "✓ 已完全覆盖目标库"
+
+      - name: Verify A and B are identical
+        run: |
+          set -uo pipefail
+          counts() {
+            psql "$1" -Atc "select tablename from pg_tables where schemaname='public' order by 1" 2>/dev/null > /tmp/t_$2.txt
+            : > /tmp/c_$2.txt
+            while read -r t; do
+              [ -z "$t" ] && continue
+              n=$(psql "$1" -Atc "select count(*) from \"$t\"" 2>/dev/null || echo ERR)
+              printf '%s\t%s\n' "$t" "$n" >> /tmp/c_$2.txt
+            done < /tmp/t_$2.txt
+          }
+          counts "$SRC_DSN" a
+          counts "$DST_DSN" b
+          join -t $'\t' -j 1 <(sort /tmp/c_a.txt) <(sort /tmp/c_b.txt) > /tmp/j.txt || true
+          awk -F'\t' '$2!=$3 {print}' /tmp/j.txt > /tmp/bad.txt
+          bad=$(wc -l < /tmp/bad.txt)
+          miss=$(comm -23 <(cut -f1 /tmp/c_a.txt | sort) <(cut -f1 /tmp/c_b.txt | sort) | wc -l)
+          extra=$(comm -13 <(cut -f1 /tmp/c_a.txt | sort) <(cut -f1 /tmp/c_b.txt | sort) | wc -l)
+          echo "源库 $(wc -l < /tmp/c_a.txt) 表 / 目标库 $(wc -l < /tmp/c_b.txt) 表"
+          echo "行数不一致 ${bad} 表 / 目标缺表 ${miss} / 目标多表 ${extra}"
+          if [ "${bad}" -gt 0 ]; then
+            awk -F'\t' '{printf "  %-40s %8s %8s\n",$1,$2,$3}' /tmp/bad.txt | head -30
+          fi
+          {
+            echo "### 数据库覆盖结果"
+            echo ""
+            echo "| 项 | 数量 |"
+            echo "| --- | --- |"
+            echo "| 源库表数 | $(wc -l < /tmp/c_a.txt) |"
+            echo "| 目标库表数 | $(wc -l < /tmp/c_b.txt) |"
+            echo "| 行数不一致 | ${bad} |"
+            echo "| 目标库缺表 | ${miss} |"
+            echo "| 目标库多表 | ${extra} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${bad}" -gt 0 ] || [ "${miss}" -gt 0 ] || [ "${extra}" -gt 0 ]; then
+            echo "::error::覆盖后有差异，请检查"
+            exit 1
+          fi
+          echo "✓ A 与 B 完全一致"

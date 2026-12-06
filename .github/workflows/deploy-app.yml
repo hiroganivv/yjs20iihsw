@@ -1,0 +1,755 @@
+name: ruoyi-app-deploy
+
+# ⚠️ 本仓库是 public，运行日志对所有人可见。
+# 任何新增的 echo / cat / tail / 报错输出，只要可能包含以下内容，都必须打码：
+#   - 连接串（postgres://…）与其主机名、端口
+#   - 隧道 token、frp 服务端地址、代理池 token、LLM API Key
+# 打码两种手段：启动时统一 `::add-mask::`（精确子串），输出前过 `sed` 正则（模糊匹配）。
+# 详细约定见 README 的「日志脱敏」一节（该 README 不随仓库分发，仅维护者本地持有）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      state_cache_key:
+        description: "可选：强制从指定快照恢复；留空自动取最近一次"
+        required: false
+        default: ""
+        type: string
+      successor:
+        description: "内部使用：接棒轮排队而非顶掉当前轮"
+        required: false
+        default: ""
+        type: string
+  # 定时触发已移除：非 successor 轮会顶掉正在服务的接棒轮。
+  # 续期交给「接棒轮(successor=true)」自维持。
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/deploy-app.yml"
+      - "deploy/**"
+
+permissions:
+  contents: read
+  actions: write
+  packages: read
+
+concurrency:
+  group: app-frp
+  cancel-in-progress: ${{ inputs.successor != 'true' }}
+
+env:
+  APP_REPO: ${{ secrets.APP_REPO }}
+  APP_REF: ${{ vars.APP_REF }}
+  APP_CMD_PKG: ${{ secrets.APP_CMD_PKG }}
+  APP_ADMIN_USER: ${{ secrets.APP_ADMIN_USER }}
+  FRP_SERVER_ADDR: ${{ secrets.FRP_SERVER_ADDR }}
+  FRP_REMOTE_PORT: ${{ secrets.FRP_REMOTE_PORT }}
+  TUNNEL_DOMAIN: ${{ vars.TUNNEL_DOMAIN }}
+  WEB_ALIAS_PORTS: ${{ secrets.WEB_ALIAS_PORTS }}
+  OOB_PORTS: ${{ secrets.OOB_PORTS }}
+  OOB_PUBLIC_HOST: ${{ secrets.OOB_PUBLIC_HOST }}
+  APP_LOCAL_PORT: ${{ secrets.APP_LOCAL_PORT }}
+  WEB_TLS_LOCAL_PORT: "8443"
+  STATE_DIR: ${{ github.workspace }}/.app-state
+  # app 运行时数据目录。备份脚本会把它增量镜像到私有 backup 仓库，
+  # 轮次启动时由 restore.sh 恢复回来。
+  APP_DATA_DIR: ${{ github.workspace }}/.app-work/data
+  NEXT_TELEMETRY_DISABLED: "1"
+  # 前后端分离：前端在 Cloudflare Pages，API 在 Tunnel 域名下，属跨域请求。
+  # 只回显白名单来源，不放行 *；未配置时后端退化为「仅同源」。
+  # 不写默认值——本文件是公开的，来源域名属于基础设施信息，只放 Variables。
+  RUOYI_ALLOWED_ORIGINS: ${{ vars.RUOYI_ALLOWED_ORIGINS }}
+
+jobs:
+  serve:
+    name: build + run + frp tunnel
+    runs-on: ubuntu-latest
+    # NOTE: no container — the pre-baked toolchain image is ~70G and leaves only
+    # 2G for Go build, causing "no space left on device". A clean runner has ~40G
+    # after cleanup, enough to compile. Hostenv tools are installed on demand below.
+    timeout-minutes: 350
+
+    env:
+      TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+      # Fixed external PostgreSQL (no local service, no cache/backup).
+      APP_PG_DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+      APP_SKILL_DIR: ${{ github.workspace }}/src/skills
+      FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
+      FRP_SERVER_PORT: ${{ secrets.FRP_BIND_PORT }}
+      APP_INIT_PASSWORD: ${{ secrets.APP_INIT_PASSWORD }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      APP_LLM_PROVIDER: ${{ vars.APP_LLM_PROVIDER }}
+      APP_LLM_MODEL: ${{ vars.APP_LLM_MODEL }}
+      APP_LLM_BASE_URL: ${{ vars.APP_LLM_BASE_URL }}
+      APP_LLM_PROXY: ${{ vars.APP_LLM_PROXY }}
+      PROXYCAT_TOKEN: ${{ secrets.PROXYCAT_TOKEN }}
+      PROXYCAT_PANEL_PORT: ${{ secrets.PROXYCAT_PANEL_PORT }}
+      # 代理池本地端口：属于基础设施细节，同样不写死在本文件里
+      PROXYCAT_LOCAL_PORT: ${{ vars.PROXYCAT_LOCAL_PORT }}
+      # 面板对外域名：由 Cloudflare Tunnel 的 ingress 指到 127.0.0.1:PROXYCAT_PANEL_PORT
+      PROXYCAT_PANEL_HOST: ${{ vars.PROXYCAT_PANEL_HOST }}
+
+    steps:
+      - name: Validate configuration
+        run: |
+          set -uo pipefail
+          missing=0
+          check() { if [ -z "${!1:-}" ]; then echo "::error::缺少配置 $1 —— $2"; missing=1; fi; }
+          check APP_REPO       "在 Settings→Variables 添加 APP_REPO（源码 owner/repo）"
+          check APP_CMD_PKG      "在 Settings→Variables 添加 APP_CMD_PKG（Go 入口包路径）"
+          check APP_ADMIN_USER   "在 Settings→Variables 添加 APP_ADMIN_USER（管理员用户名）"
+          # FRP/OOB 可选：Web 已走 Cloudflare Tunnel，frp 仅用于 OOB 回连。
+          # 未提供时跳过 frpc，后端仍可通过 tunnel 正常服务。
+          [ -z "${FRP_SERVER_ADDR:-}" ] && echo "ℹ️ FRP_SERVER_ADDR 未设置 → 跳过 frpc（OOB 不可用，Web 不受影响）"
+          [ -z "${FRP_TOKEN:-}" ] && echo "ℹ️ FRP_TOKEN 未设置 → 跳过 frpc"
+          check TUNNEL_TOKEN     "在 Settings→Secrets 添加 TUNNEL_TOKEN（Cloudflare Tunnel token）"
+          check APP_LOCAL_PORT   "在 Settings→Secrets 添加 APP_LOCAL_PORT（runner 本地 Web 端口）"
+          if [ "${missing}" -ne 0 ]; then
+            echo "::error::配置不完整，请运行 deploy/set-secrets.sh 或按 README 手工添加"
+            exit 1
+          fi
+          if [ -z "${OOB_PUBLIC_HOST:-}" ] && [ -n "${FRP_SERVER_ADDR:-}" ]; then
+            echo "OOB_PUBLIC_HOST=${FRP_SERVER_ADDR}" >> "$GITHUB_ENV"
+          fi
+          # 端口不设默认值：本文件公开，端口属于基础设施信息，只走 Secret。
+          : "${APP_LOCAL_PORT:?缺少 Secret APP_LOCAL_PORT（runner 本地 Web 端口）}"
+          echo "APP_LOCAL_PORT=${APP_LOCAL_PORT}" >> "$GITHUB_ENV"
+          echo "APP_ADDR=:${APP_LOCAL_PORT}" >> "$GITHUB_ENV"
+          echo "APP_PROXY=127.0.0.1:$(( ${APP_LOCAL_PORT} + 1 ))" >> "$GITHUB_ENV"
+          # 源码已若依化，读 RUOYI_PG_DSN / RUOYI_SKILL_DIR（不是旧 POJUN_*）
+          echo "RUOYI_PG_DSN=${APP_PG_DSN}" >> "$GITHUB_ENV"
+          echo "RUOYI_SKILL_DIR=${APP_SKILL_DIR}" >> "$GITHUB_ENV"
+          # 运行日志公开可见：把所有凭据、主机、端口一次性注册成掩码。
+          # 注意 ::add-mask:: 只做「精确子串」替换，所以整串 DSN 之外还要单独掩主机名——
+          # 驱动报错时会把 userinfo 换成 *** 再拼上主机，整串匹配不上就会漏。
+          for v in FRP_TOKEN FRP_SERVER_ADDR APP_INIT_PASSWORD ANTHROPIC_API_KEY OPENAI_API_KEY \
+                   FRP_SERVER_PORT FRP_REMOTE_PORT WEB_ALIAS_PORTS OOB_PORTS APP_LOCAL_PORT \
+                   OOB_PUBLIC_HOST PROXYCAT_TOKEN PROXYCAT_PANEL_PORT \
+                   APP_LLM_BASE_URL APP_LLM_PROXY \
+                   EXTERNAL_PG_DSN TUNNEL_TOKEN; do
+            val="${!v:-}"
+            [ -n "${val}" ] && echo "::add-mask::${val}"
+          done
+          if [ -n "${APP_PG_DSN:-}" ]; then
+            _hp=$(printf '%s' "${APP_PG_DSN}" | sed -E 's#^[^@]*@([^/?]+).*$#\1#')
+            if [ -n "${_hp}" ] && [ "${_hp}" != "${APP_PG_DSN}" ]; then
+              echo "::add-mask::${_hp}"
+              echo "::add-mask::${_hp%%:*}"
+            fi
+          fi
+          echo "✓ 配置校验通过（token/口令/主机/端口均已注册脱敏）"
+      - name: Free disk space for Go build
+        run: |
+          echo "=== before ==="; df -h / | tail -1
+          # Remove runner preinstalled heavy dirs to free space for Go module cache
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/pwsh /usr/share/swift /usr/lib/jvm \
+                      /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo apt-get clean 2>/dev/null || true
+          echo "=== after ==="; df -h / | tail -1
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ env.APP_REF }}
+          path: src
+          fetch-depth: 1
+
+      - name: Checkout deployment assets
+        uses: actions/checkout@v4
+        with:
+          path: .ci-assets
+          fetch-depth: 1
+
+      - name: Show source revision
+        run: |
+          cd src
+          commit=$(git rev-parse HEAD)
+          echo "APP_COMMIT=${commit}" >> "$GITHUB_ENV"
+          echo "源码 commit: ${commit}"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/web/package-lock.json
+
+      - name: Build static UI
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/src/web"
+          npm ci > /tmp/npm-ci.log 2>&1 || { cat /tmp/npm-ci.log; exit 1; }
+          npm run build:static > /tmp/npm-build.log 2>&1 || { cat /tmp/npm-build.log; exit 1; }
+          mkdir -p "${GITHUB_WORKSPACE}/src/server/webui/dist"
+          cp -a out/. "${GITHUB_WORKSPACE}/src/server/webui/dist/"
+          echo "静态资源文件数: $(find "${GITHUB_WORKSPACE}/src/server/webui/dist" -type f | wc -l)"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Build app binary
+        run: |
+          set -uo pipefail
+          echo "=== disk before build ==="; df -h / | tail -1
+          # modernc.org/sqlite ships huge fuzz testdata (hundreds of MB) that is
+          # not needed for compilation; delete it to stay under container overlay limit.
+          find /github/home/go/pkg/mod -type d -path '*modernc.org/sqlite*/testdata' -prune -exec rm -rf {} + 2>/dev/null || true
+          rm -rf /root/.cache/go-build /github/home/.cache/go-build 2>/dev/null || true
+          echo "=== disk after cleanup ==="; df -h / | tail -1
+          cd "${GITHUB_WORKSPACE}/src"
+          built=0
+          for attempt in 1 2 3; do
+            if CGO_ENABLED=0 go build -tags embedui -trimpath \
+                 -ldflags "-s -w -buildid=" \
+                 -o /tmp/app-bin ${APP_CMD_PKG}; then
+              built=1; break
+            fi
+            echo "::warning::build attempt ${attempt} failed, retrying in 20s"
+            sleep 20
+          done
+          [ "${built}" -eq 1 ] || { echo "::error::build failed after 3 attempts"; exit 1; }
+          /tmp/app-bin -h 2>&1 | head -5 || true
+          echo "✓ 二进制构建完成"
+
+      - name: Install hostenv tools (background)
+        # 渗透工具装在 runner 本地磁盘上，而每次交接都是全新 VM，必须重装。
+        # 这里异步跑：与 frp / OOB 初始化并行，服务照常先起来，工具在随后
+        # 十几分钟内补齐——不把每次接手的停机窗口再拉长十几分钟。
+        # 安装配方来自 pojun-hostd 的 catalog（与「宿主环境」页同一份清单，
+        # 不存在页面上列了、安装器却不会装的漂移）。
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          cd "${GITHUB_WORKSPACE}/src"
+          if ! CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" \
+                 -o /tmp/hostd-bin ./cmd/pojun-hostd; then
+            echo "::warning::hostd 构建失败，跳过工具预装"
+            exit 0
+          fi
+          nohup bash -c '
+            for attempt in 1 2 3; do
+              # --preserve-env=PATH：sudo 默认把 PATH 重置成 secure_path，
+              # 导致 catalog 里依赖 npm 的配方（wedecode）找不到 node。
+              if sudo --preserve-env=PATH /tmp/hostd-bin -install-all; then
+                echo "[hostd] 预装完成（第 ${attempt} 轮）"
+                exit 0
+              fi
+              echo "[hostd] 第 ${attempt} 轮存在失败项，30s 后重试"
+              sleep 30
+            done
+            echo "[hostd] 三轮后仍有失败项，见上方日志"
+          ' > /tmp/hostd-install.log 2>&1 &
+          echo $! > /tmp/hostd-install.pid
+          echo "✓ 工具预装已后台启动 pid=$(cat /tmp/hostd-install.pid)"
+
+      - name: Install frpc
+        run: |
+          set -euo pipefail
+          if [ -z "${FRP_SERVER_ADDR:-}" ] || [ -z "${FRP_TOKEN:-}" ]; then
+            echo "跳过 frpc 安装（未配置 FRP）"
+            exit 0
+          fi
+          ver="v0.62.0"
+          num="${ver#v}"
+          curl -fsSL -o /tmp/frp.tgz \
+            "https://github.com/fatedier/frp/releases/download/${ver}/frp_${num}_linux_amd64.tar.gz"
+          tar -xzf /tmp/frp.tgz -C /tmp
+          install -m 0755 "/tmp/frp_${num}_linux_amd64/frpc" /usr/local/bin/frpc
+          frpc -v
+
+      - name: Render frpc.toml
+        run: |
+          set -euo pipefail
+          if [ -z "${FRP_SERVER_ADDR:-}" ] || [ -z "${FRP_TOKEN:-}" ]; then
+            echo "跳过 frpc 配置（FRP 未配置，Web 走 Cloudflare Tunnel）"
+            touch /tmp/frp-disabled
+            exit 0
+          fi
+          : "${FRP_TOKEN:?缺少 Environment secret FRP_TOKEN（frps auth.token）}"
+          : "${FRP_SERVER_PORT:?缺少 Secret FRP_BIND_PORT（frps bindPort）}"
+          case "${FRP_SERVER_PORT}" in
+            ''|*[!0-9]*) echo "FRP_BIND_PORT 必须是纯数字端口" >&2; exit 1 ;;
+          esac
+          token_escaped=${FRP_TOKEN//\\/\\\\}
+          token_escaped=${token_escaped//\"/\\\"}
+          {
+            echo "serverAddr = \"${FRP_SERVER_ADDR}\""
+            echo "serverPort = ${FRP_SERVER_PORT}"
+            echo "loginFailExit = false"
+            echo "log.to = \"/tmp/frpc.log\""
+            echo "log.level = \"info\""
+            echo "auth.method = \"token\""
+            echo "auth.token = \"${token_escaped}\""
+            echo ""
+            echo "transport.poolCount = 4"
+            echo "transport.heartbeatInterval = 15"
+            echo "transport.heartbeatTimeout = 45"
+            echo ""
+            # Web 入口走 Cloudflare Tunnel；frpc 只保留 OOB 回连
+            if [ -n "${OOB_PORTS}" ]; then
+              IFS=',' read -ra oob_arr <<< "${OOB_PORTS}"
+              for p in "${oob_arr[@]}"; do
+                p="$(printf '%s' "${p}" | tr -d '[:space:]')"
+                case "${p}" in
+                  ''|*[!0-9]*) continue ;;
+                esac
+                if [ "${p}" = "${FRP_SERVER_PORT}" ] || [ "${p}" = "${FRP_REMOTE_PORT}" ]; then
+                  continue
+                fi
+                echo ""
+                echo "[[proxies]]"
+                echo "name = \"ruoyi-oob-${p}\""
+                echo "type = \"tcp\""
+                echo "localIP = \"127.0.0.1\""
+                echo "localPort = ${p}"
+                echo "remotePort = ${p}"
+              done
+            fi
+          # ProxyCat 面板不走 frp：它和 Web 入口一样由 Cloudflare Tunnel 提供
+          # （ingress: pc.<域名> -> http://127.0.0.1:${PROXYCAT_PANEL_PORT}），
+          # 所以这里不再生成 [[proxies]] 段，frp 只留 OOB 回连。
+          } > /tmp/frpc.toml
+          echo "✓ frpc.toml 已生成（$(grep -c '\[\[proxies\]\]' /tmp/frpc.toml) 个代理，内容已脱敏不回显）"
+          frpc verify -c /tmp/frpc.toml 2>/dev/null || echo "::warning::frpc 配置校验未通过"
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL -o /tmp/cloudflared \
+              "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          fi
+          cloudflared --version
+
+      - name: Start Cloudflare Tunnel (Web 入口)
+        run: |
+          set -euo pipefail
+          : "${TUNNEL_TOKEN:?缺少 Secret TUNNEL_TOKEN}"
+          echo "::add-mask::${TUNNEL_TOKEN}"
+          nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
+            > /tmp/cloudflared.log 2>&1 &
+          echo $! > /tmp/cloudflared.pid
+          echo "CLOUDFLARED_PID=$(cat /tmp/cloudflared.pid)"
+          ok=0
+          for i in $(seq 1 60); do
+            if pgrep -f 'cloudflared tunnel' >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::error::cloudflared 启动失败"; tail -40 /tmp/cloudflared.log; exit 1; }
+          echo "✓ Cloudflare Tunnel 已连接（Web 入口: https://${TUNNEL_DOMAIN:-见CF后台配置}）"
+
+      - name: Start ProxyCat proxy pool
+        run: |
+          set -euo pipefail
+          # ProxyCat is optional: without a panel token, app runs with direct egress.
+          if [ -z "${PROXYCAT_TOKEN:-}" ]; then
+            echo "PROXYCAT_TOKEN 未设置 → 跳过代理池，app 直连出站"
+            touch /tmp/proxycat-disabled
+            exit 0
+          fi
+          PC_DIR=/opt/proxycat
+          if [ ! -f "${PC_DIR}/ProxyCat.py" ]; then
+            rm -rf "${PC_DIR}"
+            git clone --depth 1 https://github.com/honmashironeko/ProxyCat.git "${PC_DIR}"
+          fi
+          # Clean runner has no Python deps preinstalled (previously baked into toolchain image)
+          python3 -m pip install --quiet --disable-pip-version-check -r "${PC_DIR}/requirements.txt" 2>&1 | tail -5 || \
+            python3 -m pip install --quiet --disable-pip-version-check flask requests 2>&1 | tail -5
+          # 绕过名单：这些是平台后台任务（漏洞情报/更新/mihomo）的官方源，
+          # 走 ProxyCat 免费池会撞 87% 坏代理导致 407；让它们从 runner 本机直连。
+          # agent 的目标流量目标不在名单里，仍走代理池，不受影响。
+          cat > "${PC_DIR}/config/bypass_whitelist.txt" <<'BYPASS'
+          # 平台维护类目标直连（不经免费代理池，避免 407）
+          services.nvd.nist.gov
+          www.cisa.gov
+          api.github.com
+          github.com
+          objects.githubusercontent.com
+          raw.githubusercontent.com
+          codeload.github.com
+          epss.empiricalsecurity.com
+          BYPASS
+          # 关闭 ProxyCat 出口认证：仓库自带 [Users] 里有 k/neko 两个账号，
+          # 导致 auth_required=True，ruoyi 无凭据连代理端口被 407 秒拒（latency=0）。
+          # 注释掉这两行用户即可；面板 token 独立鉴权不受影响。
+          sed -i 's|^k = 123|#k = 123|; s|^neko = 123456|#neko = 123456|' "${PC_DIR}/config/config.ini"
+          echo "✓ 已关闭 ProxyCat 出口认证（修复 407）"
+          # 面板 token（frp 暴露到公网，必须鉴权）
+          sed -i "s|^token = .*|token = ${PROXYCAT_TOKEN}|" "${PC_DIR}/config/config.ini"
+          # 代理/面板端口来自配置，不写死（本文件公开）
+          : "${PROXYCAT_LOCAL_PORT:?缺少 Variable PROXYCAT_LOCAL_PORT（代理池本地端口）}"
+          sed -i "s|^port = .*|port = ${PROXYCAT_LOCAL_PORT}|" "${PC_DIR}/config/config.ini"
+          if [ -n "${PROXYCAT_PANEL_PORT:-}" ]; then
+            sed -i "s|^web_port = .*|web_port = ${PROXYCAT_PANEL_PORT}|" "${PC_DIR}/config/config.ini"
+          fi
+          cd "${PC_DIR}"
+          nohup python3 app.py > /tmp/proxycat.log 2>&1 &
+          echo $! > /tmp/proxycat.pid
+          echo "PROXYCAT_PID=$(cat /tmp/proxycat.pid)"
+          # 等代理端口就绪
+          ok=0
+          for i in $(seq 1 90); do
+            if (echo > /dev/tcp/127.0.0.1/${PROXYCAT_LOCAL_PORT}) 2>/dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          if [ "${ok}" -ne 1 ]; then
+            # 代理池是「增强项」：起不来就退回直连出站，不能因此拖垮整轮部署。
+            echo "::warning::ProxyCat 未在 180s 内就绪，本轮退回直连出站"
+            tail -30 /tmp/proxycat.log || true
+            touch /tmp/proxycat-disabled
+            exit 0
+          fi
+          # 面板端口也要起来
+          if [ -n "${PROXYCAT_PANEL_PORT:-}" ]; then
+            for i in $(seq 1 30); do
+              if curl -fsS -o /dev/null "http://127.0.0.1:${PROXYCAT_PANEL_PORT}/" 2>/dev/null; then break; fi
+              sleep 2
+            done
+          fi
+          echo "✓ ProxyCat 就绪（代理端口 ${PROXYCAT_LOCAL_PORT}，面板端口 ${PROXYCAT_PANEL_PORT:-未启用}）"
+
+      - name: Preflight database write permission
+        run: |
+          set -uo pipefail
+          # Fail fast if the DB user can't create tables — otherwise app hangs
+          # applying schema.sql for 15 min and health check times out.
+          command -v psql >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql-client >/dev/null 2>&1
+          PROBE="ruoyi_preflight_$(date +%s)"
+          OUT=$(psql "$APP_PG_DSN" -v ON_ERROR_STOP=1 -Atc \
+            "CREATE TABLE ${PROBE}(x int); DROP TABLE ${PROBE}; SELECT 'WRITE_OK';" 2>&1) || true
+          # 运行日志是公开的：连接串与主机名一律打码，只留结论。
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org)[:0-9]*#<host>#g'; }
+          if ! echo "$OUT" | grep -q WRITE_OK; then
+            echo "::error::数据库用户无建表权限，app 会卡在 schema 初始化。请在 DB 控制台执行: GRANT ALL ON SCHEMA public TO <user>;"
+            echo "db probe (sanitized): $(echo "$OUT" | scrub | tail -3)"
+            exit 1
+          fi
+          echo "✓ 数据库写权限正常"
+
+      - name: Start app
+        run: |
+          set -euo pipefail
+          # 删除旧自签证书，让 app 用打过补丁的源码重新签发 CN=net Local CA
+          rm -rf "${APP_DATA_DIR}/tls"
+          echo "✓ 已清除旧 TLS 证书目录，app 将重新签发 net 证书"
+          cd "${GITHUB_WORKSPACE}/src"
+          # ProxyCat optional: only pass -proxy if it is actually running
+          PROXY_ARG=""
+          if [ ! -f /tmp/proxycat-disabled ]; then
+            PROXY_ARG="-proxy ${APP_PROXY}"
+            echo "$PROXY_ARG" > /tmp/proxy-arg.txt
+          fi
+          nohup /tmp/app-bin \
+            -addr "${APP_ADDR}" \
+            -data "${APP_DATA_DIR}" \
+            $PROXY_ARG \
+            > /tmp/app-server.log 2>&1 &
+          echo $! > /tmp/app.pid
+          echo "APP_PID=$(cat /tmp/app.pid)"
+          ok=0
+          for i in $(seq 1 450); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" 2>/dev/null; then
+              echo "✓ /api/health 就绪（第 ${i} 次探测）"
+              ok=1
+              break
+            fi
+            # 每 15 次探测打印一次日志，便于实时定位启动失败原因。
+            # 日志公开可见，连接串与主机名必须打码。
+            if [ $((i % 15)) -eq 0 ]; then
+              echo "--- app log (probe $i) ---"
+              tail -12 /tmp/app-server.log 2>/dev/null | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org)[:0-9]*#<host>#g' || true
+              echo "--- end ---"
+            fi
+            sleep 2
+          done
+          if [ "${ok}" -ne 1 ]; then
+            echo "::error::App 未在 900s 内就绪"
+            tail -80 /tmp/app-server.log | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org)[:0-9]*#<host>#g'
+            exit 1
+          fi
+          curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || true
+
+      - name: Auto-init admin password (first deploy)
+        run: |
+          set -uo pipefail
+          TOKEN_FILE="${APP_DATA_DIR}/setup-token"
+          STATUS=$(curl -sS -m 10 "http://127.0.0.1:${APP_LOCAL_PORT}/api/auth/status" 2>/dev/null || echo '{}')
+          echo "auth status: ${STATUS}"
+          if echo "${STATUS}" | grep -q '"initialized":false'; then
+            if [ -s "${TOKEN_FILE}" ]; then
+              ST=$(tr -d '[:space:]' < "${TOKEN_FILE}")
+              echo "::add-mask::${ST}"
+              CODE=$(curl -sS -m 12 -o /tmp/init-resp.json -w '%{http_code}' -X POST "http://127.0.0.1:${APP_LOCAL_PORT}/api/auth/init" -H "Content-Type: application/json" -H "X-Setup-Token: ${ST}" -d "{\"password\":\"${APP_INIT_PASSWORD}\"}" || echo 000)
+              echo "init HTTP ${CODE}: $(cat /tmp/init-resp.json 2>/dev/null | head -c 200)"
+              [ "${CODE}" = "200" ] && echo "OK admin password auto-initialized" || echo "::warning::auto init failed, please complete setup manually"
+            else
+              echo "::warning::setup-token file missing, skip auto init"
+            fi
+          else
+            echo "OK already initialized, skip"
+          fi
+
+      - name: Point ruoyi global proxy at ProxyCat
+        run: |
+          set -uo pipefail
+          if [ -f /tmp/proxycat-disabled ]; then
+            echo "ProxyCat 未启用，跳过 global_proxy 设置"
+            exit 0
+          fi
+          BASE="http://127.0.0.1:${APP_LOCAL_PORT}"
+          # 登录拿 JWT
+          TOKEN=$(curl -sS -m 15 -X POST "${BASE}/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"${APP_ADMIN_USER}\",\"password\":\"${APP_INIT_PASSWORD}\"}" \
+            2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin).get('token',''))" 2>/dev/null || true)
+          echo "::add-mask::${TOKEN}"
+          if [ -z "${TOKEN}" ]; then
+            echo "::warning::未拿到 JWT，跳过 global_proxy 设置"
+            exit 0
+          fi
+          CODE=$(curl -sS -m 15 -o /tmp/gp-resp.json -w '%{http_code}' -X PUT "${BASE}/api/settings" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -d "{\"global_proxy\":\"http://127.0.0.1:${PROXYCAT_LOCAL_PORT}\"}" || echo 000)
+          echo "global_proxy set -> HTTP ${CODE}"
+          [ "${CODE}" = "200" ] && echo "✓ ruoyi 出站流量已指向 ProxyCat" \
+            || echo "::warning::global_proxy 设置失败: $(head -c 200 /tmp/gp-resp.json)"
+          exit 0
+
+      - name: Init admin and start OOB listeners
+        id: oob
+        run: |
+          set -uo pipefail
+          BASE="http://127.0.0.1:${APP_LOCAL_PORT}"
+          token=""
+          if [ -n "${APP_INIT_PASSWORD:-}" ]; then
+            init_code=$(curl -sS -o /tmp/app-init.json -w '%{http_code}' \
+              -X POST "${BASE}/api/auth/init" \
+              -H 'Content-Type: application/json' \
+              -d "{\"password\":\"${APP_INIT_PASSWORD}\"}" || echo 000)
+            echo "auth/init -> HTTP ${init_code}"
+            login_code=$(curl -sS -o /tmp/app-login.json -w '%{http_code}' \
+              -X POST "${BASE}/api/auth/login" \
+              -H 'Content-Type: application/json' \
+              -d "{\"username\":\"${APP_ADMIN_USER}\",\"password\":\"${APP_INIT_PASSWORD}\"}" || echo 000)
+            echo "auth/login -> HTTP ${login_code}"
+            token=$(python3 -c "import json;print(json.load(open('/tmp/app-login.json')).get('token',''))" 2>/dev/null || true)
+          fi
+          if [ -z "${token}" ]; then
+            echo "::warning::未拿到 JWT，跳过自动启动 OOB 监听器（可在 UI 手动启动）"
+            echo "oob_ready=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ok=0; total=0
+          case "${OOB_PORTS}" in none|None|NONE|'') echo "OOB_PORTS=none，跳过监听器"; echo "oob_ready=0" >> "$GITHUB_OUTPUT"; exit 0 ;; esac
+          IFS=',' read -ra ports <<< "${OOB_PORTS}"
+          for p in "${ports[@]}"; do
+            p="$(printf '%s' "${p}" | tr -d '[:space:]')"
+            case "${p}" in ''|*[!0-9]*) continue ;; esac
+            if [ "${p}" = "${FRP_SERVER_PORT}" ] || [ "${p}" = "${FRP_REMOTE_PORT}" ]; then continue; fi
+            total=$((total + 1))
+            code=$(curl -sS -o /tmp/app-listener.json -w '%{http_code}' \
+              -X POST "${BASE}/api/listeners" \
+              -H 'Content-Type: application/json' \
+              -H "Authorization: Bearer ${token}" \
+              -d "{\"name\":\"oob-${p}\",\"port\":${p}}" || echo 000)
+            echo "listener oob-${p} -> HTTP ${code}"
+            if [ "${code}" = "200" ]; then ok=$((ok + 1)); fi
+          done
+          echo "oob_ready=${ok}/${total}" >> "$GITHUB_OUTPUT"
+
+      - name: Start frpc tunnel
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/frp-disabled ]; then
+            echo "跳过 frpc 启动（未配置 FRP）"
+            exit 0
+          fi
+          nohup frpc -c /tmp/frpc.toml > /tmp/frpc-run.log 2>&1 &
+          echo $! > /tmp/frpc.pid
+          sleep 8
+          if ! pgrep -f 'frpc -c /tmp/frpc.toml' >/dev/null 2>&1; then
+            # frp 只承载 OOB 回连，Web 入口在 Cloudflare Tunnel 上，不能因为它挂掉整轮。
+            echo "::warning::frpc 启动失败（OOB 回连不可用，Web 不受影响；keepalive 会继续重试）"
+            # frpc 日志里带 serverAddr，公开日志必须打码
+            tail -60 /tmp/frpc-run.log | sed -E 's#([0-9]{1,3}\.){3}[0-9]{1,3}#<ip>#g'
+            exit 0
+          fi
+          echo "✓ frpc 已连接（仅 OOB 回连端口，服务端地址已脱敏）"
+          echo "Web 入口由 Cloudflare Tunnel 提供: https://${TUNNEL_DOMAIN:-<CF后台域名>}"
+
+      - name: Verify public endpoints
+        run: |
+          set -uo pipefail
+          echo "=== 本地 ==="
+          curl -sS -m 8 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || true
+          echo ""
+          echo "=== 公网（Cloudflare Tunnel）==="
+          if [ -n "${TUNNEL_DOMAIN:-}" ]; then
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://${TUNNEL_DOMAIN}/api/health" || echo 000)
+            echo "https://${TUNNEL_DOMAIN}/api/health -> HTTP ${code}"
+          else
+            echo "TUNNEL_DOMAIN 未设置，跳过公网验证（请在 CF 后台查看 tunnel 状态）"
+          fi
+          echo "=== OOB 回连端口（frp）==="
+          echo "frpc 仅代理 OOB 端口，Web 入口已移交 Cloudflare Tunnel"
+          # 从 runner 连公网 frps 的同端口，等于绕一圈回到本机监听器：
+          # 通了说明「frpc 隧道 + app 监听器」两段都活着。
+          if [ -f /tmp/frp-disabled ]; then
+            echo "frp 未启用，跳过 OOB 端口探测"
+          else
+            IFS=',' read -ra _oob <<< "${OOB_PORTS:-}"
+            for p in "${_oob[@]}"; do
+              p="$(printf '%s' "${p}" | tr -d '[:space:]')"
+              case "${p}" in ''|*[!0-9]*) continue ;; esac
+              if timeout 6 bash -c "echo > /dev/tcp/${FRP_SERVER_ADDR}/${p}" 2>/dev/null; then
+                echo "oob ${p} -> 可达"
+              else
+                echo "oob ${p} -> 暂不可达（监听器可能未起）"
+              fi
+            done
+          fi
+          echo "=== 代理池面板（Cloudflare Tunnel）==="
+          if [ -n "${PROXYCAT_PANEL_HOST:-}" ] && [ ! -f /tmp/proxycat-disabled ]; then
+            pcode=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+              "https://${PROXYCAT_PANEL_HOST}/" || echo 000)
+            echo "https://${PROXYCAT_PANEL_HOST}/ -> HTTP ${pcode}（401/403 = 面板在，令牌未带）"
+          else
+            echo "面板未启用或未配置 PROXYCAT_PANEL_HOST，跳过"
+          fi
+
+      - name: Verify hostenv toolchain ready (after frp up)
+        # 只有在 app + frp 隧道完全就绪后才查 hostenv——避免交接空窗期误判。
+        # 注意：工具预装是后台异步跑的（见 Install hostenv tools），这里只做
+        # 「就绪后快照」，装完前数字偏小是正常的，页面会随后自动变多。
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ -f /tmp/hostd-install.pid ]; then
+            if kill -0 "$(cat /tmp/hostd-install.pid)" 2>/dev/null; then
+              echo "[hostd] 后台预装仍在进行中（快照数字会偏小）"
+              tail -3 /tmp/hostd-install.log 2>/dev/null || true
+            else
+              echo "[hostd] 后台预装已结束："
+              grep -E "预装结束|预装完成|\[fail\]" /tmp/hostd-install.log 2>/dev/null | tail -25 || true
+            fi
+          fi
+          BASE="https://${TUNNEL_DOMAIN:-127.0.0.1:${APP_LOCAL_PORT}}"
+          # 先确认公网入口真的通（frp 已起来），不通就不查（避免误判）
+          code=$(curl -ksS -o /dev/null -w '%{http_code}' --max-time 15 "${BASE}/api/health" || echo 000)
+          if [ "${code}" != "200" ]; then
+            echo "::warning::公网入口未就绪(HTTP ${code})，跳过 hostenv 校验（非工具问题）"
+            exit 0
+          fi
+          token=$(curl -ksS -m 20 -X POST "${BASE}/api/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"${APP_ADMIN_USER}\",\"password\":\"${APP_INIT_PASSWORD}\"}" \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+          if [ -z "${token}" ]; then
+            echo "::warning::登录失败(可能限流)，跳过 hostenv 校验"
+            exit 0
+          fi
+          curl -ksS -m 20 "${BASE}/api/hostenv/status" -H "Authorization: Bearer ${token}" \
+            > /tmp/hostenv.json 2>/dev/null || true
+          python3 - <<'PYEOF'
+          import json, os
+          try:
+              d = json.load(open('/tmp/hostenv.json'))
+              tools = d.get('tools', [])
+              ok = sum(1 for t in tools if t.get('available'))
+              total = len(tools)
+              miss = [t['id'] for t in tools if not t.get('available')]
+              print(f"[hostenv] {ok}/{total} tools available")
+              if miss: print("[hostenv] missing:", ', '.join(miss))
+              summary = os.environ.get('GITHUB_STEP_SUMMARY', '')
+              if summary:
+                  with open(summary, 'a') as f:
+                      f.write(f'### Hostenv readiness\n\n{ok}/{total} tools available\n')
+                      if miss: f.write('Missing: ' + ', '.join(miss) + '\n')
+          except Exception as e:
+              print('[hostenv] parse failed:', e)
+          PYEOF
+
+      - name: Prune old workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e +o pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          CUTOFF=$(date -u -d '2 days ago' +%s)
+          gh api "repos/${REPO}/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status=="completed") | "\(.id) \(.created_at)"' \
+          | while read -r id created; do
+            [ -z "$id" ] && continue
+            [ "$id" = "${GITHUB_RUN_ID}" ] && continue
+            TS=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+            [ "$TS" -lt "$CUTOFF" ] && gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1
+          done
+          echo "✓ old workflow runs pruned"
+          exit 0
+
+      - name: Queue successor run
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY}"
+          wf="deploy-app.yml"
+          branch=$(gh api "repos/${repo}" --jq '.default_branch')
+          for i in 1 2 3; do
+            if gh workflow run "${wf}" --repo "${repo}" --ref "${branch}" -f successor=true; then
+              echo "✓ 接棒轮已排入队列（第 ${i} 次尝试，successor=true）"
+              exit 0
+            fi
+            echo "触发失败，5 秒后重试（${i}/3）" >&2
+            sleep 5
+          done
+          echo "::error::无法排入接棒轮；链条可能中断，交给 keep-online 看门狗" >&2
+          exit 1
+
+      - name: Serve with keepalive
+        run: |
+          set -uo pipefail
+          # 实时备份：每 3 分钟把数据库快照 + 证据文件推到私有 backup 仓库。
+          # 后台异步执行，不阻塞心跳（app/frp 崩了要能立刻重启）。
+          started=$(date +%s)
+          n=0
+          while true; do
+            n=$((n+1))
+            if [ ! -f /tmp/frp-disabled ] && ! pgrep -f 'frpc -c /tmp/frpc.toml' >/dev/null 2>&1; then
+              echo "[$(date +%T)] frpc 不在，重启"
+              nohup frpc -c /tmp/frpc.toml >> /tmp/frpc-run.log 2>&1 &
+            fi
+            if ! pgrep -f 'cloudflared tunnel' >/dev/null 2>&1; then
+              echo "[$(date +%T)] cloudflared 不在，重启"
+              nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" >> /tmp/cloudflared.log 2>&1 &
+              echo $! > /tmp/cloudflared.pid
+            fi
+            if [ ! -f /tmp/proxycat-disabled ] && ! kill -0 "$(cat /tmp/proxycat.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] ProxyCat 不在，重启"
+              cd /opt/proxycat
+              nohup python3 app.py >> /tmp/proxycat.log 2>&1 &
+              echo $! > /tmp/proxycat.pid
+            fi
+            if ! kill -0 "$(cat /tmp/app.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] app 不在，重启"
+              cd "${GITHUB_WORKSPACE}/src"
+              RP=""
+              [ -f /tmp/proxy-arg.txt ] && RP="$(cat /tmp/proxy-arg.txt)"
+              nohup /tmp/app-bin -addr "${APP_ADDR}" -data "${APP_DATA_DIR}" \
+                $RP >> /tmp/app-server.log 2>&1 &
+              echo $! > /tmp/app.pid
+            fi
+            edge=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || echo 000)
+            echo "[$(date +%T)] 心跳 #${n} health=${edge} frp=$(pgrep -fc 'frpc -c /tmp/frpc.toml' || true) app=$(pgrep -fc app-bin || true)"
+            sleep 30
+          done
+        timeout-minutes: 340

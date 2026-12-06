@@ -1,0 +1,179 @@
+name: db-migrate
+
+# 一次性把「共享库」的数据搬到「私有远程库」。
+#
+# 源库固定取仓库里已有的 secret EXTERNAL_PG_DSN（当前线上在用的那个），
+# 目标库取临时 secret NEW_PG_DSN。跑完把 EXTERNAL_PG_DSN 改成新值即可完成切换，
+# 所以这个 workflow 只做「搬」和「验」，不碰线上配置。
+#
+# 本仓库是 public，运行日志公开可见：全程不打 DSN，报错统一过 scrub。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "verify=只比对两边行数 / migrate=先 dump 再 restore"
+        required: true
+        type: choice
+        options: [verify, migrate]
+        default: verify
+      clean:
+        description: "restore 前清空目标库已有对象（目标库已有旧数据时选 true）"
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: 'mode=migrate 时必须输入 MIGRATE 作为二次确认'
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-migrate
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SRC_DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+      DST_DSN: ${{ secrets.NEW_PG_DSN }}
+
+    steps:
+      - name: Validate configuration
+        run: |
+          set -uo pipefail
+          [ -n "${SRC_DSN:-}" ] || { echo "::error::缺少 secret EXTERNAL_PG_DSN（源库）"; exit 1; }
+          [ -n "${DST_DSN:-}" ] || { echo "::error::缺少 secret NEW_PG_DSN（目标库）"; exit 1; }
+          if [ "${{ inputs.mode }}" = "migrate" ] && [ "${{ inputs.confirm }}" != "MIGRATE" ]; then
+            echo "::error::mode=migrate 需要在 confirm 里输入 MIGRATE"
+            exit 1
+          fi
+          # 两个 DSN 指向同一个库等于自己搬自己，直接拦下
+          if [ "${SRC_DSN}" = "${DST_DSN}" ]; then
+            echo "::error::源库与目标库 DSN 相同，拒绝执行"
+            exit 1
+          fi
+          # 公开日志：整串与主机名都注册成掩码
+          for v in SRC_DSN DST_DSN; do
+            val="${!v}"
+            echo "::add-mask::${val}"
+            hp=$(printf '%s' "${val}" | sed -E 's#^[^@]*@([^/?]+).*$#\1#')
+            [ -n "${hp}" ] && echo "::add-mask::${hp}" && echo "::add-mask::${hp%%:*}"
+          done
+          echo "✓ 配置就绪（源库/目标库均已注册脱敏）"
+
+      - name: Install PostgreSQL 16 client
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          # pg_dump 版本必须 >= 服务端版本
+          sudo apt-get install -y -qq postgresql-client-16
+          psql --version
+
+      - name: Preflight both databases
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          for pair in "源库:${SRC_DSN}" "目标库:${DST_DSN}"; do
+            name="${pair%%:*}"; dsn="${pair#*:}"
+            out=$(psql "$dsn" -Atc "select current_setting('server_version'), current_database(), current_user" 2>&1) || {
+              echo "::error::${name}连接失败"; echo "$out" | scrub | tail -5; exit 1; }
+            echo "${name} 连接正常（server_version / db / user 已脱敏，不打印）"
+          done
+          # 目标库必须可建表（PG15+ 的 public schema 默认不给 PUBLIC 建表权限）
+          probe="ruoyi_migrate_probe_$(date +%s)"
+          out=$(psql "$DST_DSN" -v ON_ERROR_STOP=1 -Atc \
+            "CREATE TABLE ${probe}(x int); DROP TABLE ${probe}; SELECT 'WRITE_OK';" 2>&1) || true
+          if ! echo "$out" | grep -q WRITE_OK; then
+            echo "::error::目标库无建表权限，请执行: GRANT ALL ON SCHEMA public TO <user>;"
+            echo "$out" | scrub | tail -5
+            exit 1
+          fi
+          echo "✓ 目标库可建表"
+
+      - name: Dump source database
+        if: inputs.mode == 'migrate'
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          echo "开始 dump（-Fc 自定义格式，含数据与序列）"
+          if ! pg_dump --no-owner --no-acl --format=custom --file=/tmp/ruoyi.dump "$SRC_DSN" 2>/tmp/dump.err; then
+            echo "::error::pg_dump 失败"; scrub < /tmp/dump.err | tail -20; exit 1
+          fi
+          ls -lh /tmp/ruoyi.dump | awk '{print "dump 大小:", $5}'
+          pg_restore --list /tmp/ruoyi.dump | grep -c "TABLE DATA" | awk '{print "含数据的表:", $1}'
+
+      - name: Restore into target database
+        if: inputs.mode == 'migrate'
+        run: |
+          set -uo pipefail
+          scrub() { sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g; s#[A-Za-z0-9._-]+\.(com|net|io|cn|org|internal|local)[:0-9]*#<host>#g'; }
+          ARGS="--no-owner --no-acl --single-transaction --exit-on-error"
+          if [ "${{ inputs.clean }}" = "true" ]; then
+            ARGS="${ARGS} --clean --if-exists"
+            echo "目标库将先清空已有对象"
+          fi
+          if ! pg_restore ${ARGS} --dbname="$DST_DSN" /tmp/ruoyi.dump 2>/tmp/restore.err; then
+            echo "::error::pg_restore 失败"; scrub < /tmp/restore.err | tail -25; exit 1
+          fi
+          echo "✓ 数据已导入目标库"
+
+      - name: Compare row counts
+        run: |
+          set -uo pipefail
+          counts() {
+            psql "$1" -Atc "select tablename from pg_tables where schemaname='public' order by 1" 2>/dev/null > /tmp/t_$2.txt
+            : > /tmp/c_$2.txt
+            while read -r t; do
+              [ -z "$t" ] && continue
+              n=$(psql "$1" -Atc "select count(*) from \"$t\"" 2>/dev/null || echo ERR)
+              printf '%s\t%s\n' "$t" "$n" >> /tmp/c_$2.txt
+            done < /tmp/t_$2.txt
+          }
+          counts "$SRC_DSN" src
+          counts "$DST_DSN" dst
+          echo "源库表数: $(wc -l < /tmp/c_src.txt)  目标库表数: $(wc -l < /tmp/c_dst.txt)"
+          join -t $'\t' -j 1 <(sort /tmp/c_src.txt) <(sort /tmp/c_dst.txt) > /tmp/joined.txt || true
+          awk -F'\t' '$2!=$3 {print}' /tmp/joined.txt > /tmp/mismatch.txt
+          miss=$(comm -23 <(cut -f1 /tmp/c_src.txt | sort) <(cut -f1 /tmp/c_dst.txt | sort) | wc -l)
+          extra=$(comm -13 <(cut -f1 /tmp/c_src.txt | sort) <(cut -f1 /tmp/c_dst.txt | sort) | wc -l)
+          bad=$(wc -l < /tmp/mismatch.txt)
+          echo "行数不一致: ${bad} 表；目标库缺表: ${miss}；目标库多表: ${extra}"
+          if [ "${bad}" -gt 0 ]; then
+            echo "--- 不一致明细（表 / 源 / 目标）---"
+            awk -F'\t' '{printf "  %-40s %8s %8s\n", $1, $2, $3}' /tmp/mismatch.txt | head -40
+          fi
+          {
+            echo "### 迁库比对"
+            echo ""
+            echo "| 项 | 数量 |"
+            echo "| --- | --- |"
+            echo "| 源库表数 | $(wc -l < /tmp/c_src.txt) |"
+            echo "| 目标库表数 | $(wc -l < /tmp/c_dst.txt) |"
+            echo "| 行数不一致 | ${bad} |"
+            echo "| 目标库缺表 | ${miss} |"
+            echo "| 目标库多表 | ${extra} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${bad}" -gt 0 ] || [ "${miss}" -gt 0 ]; then
+            echo "::warning::存在差异，请确认是否为源库运行中产生的增量；切换前建议再跑一次 migrate"
+          else
+            echo "✓ 两边完全一致"
+          fi
+
+      - name: Next step
+        run: |
+          echo "比对通过后切换："
+          echo "  gh secret set EXTERNAL_PG_DSN -R ${GITHUB_REPOSITORY} --body '<新库 DSN>'"
+          echo "  然后触发一次 ruoyi-app-deploy（workflow_dispatch 即可）"
+          echo "旧库先别删，保留到新库稳定运行若干轮之后再回收。"
