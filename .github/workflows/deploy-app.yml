@@ -39,12 +39,12 @@ concurrency:
 
 env:
   APP_REPO: ${{ secrets.APP_REPO }}
-  APP_REF: ${{ vars.APP_REF }}
+  APP_REF: ${{ secrets.APP_REF }}
   APP_CMD_PKG: ${{ secrets.APP_CMD_PKG }}
   APP_ADMIN_USER: ${{ secrets.APP_ADMIN_USER }}
   FRP_SERVER_ADDR: ${{ secrets.FRP_SERVER_ADDR }}
   FRP_REMOTE_PORT: ${{ secrets.FRP_REMOTE_PORT }}
-  TUNNEL_DOMAIN: ${{ vars.TUNNEL_DOMAIN }}
+  TUNNEL_DOMAIN: ${{ secrets.TUNNEL_DOMAIN }}
   WEB_ALIAS_PORTS: ${{ secrets.WEB_ALIAS_PORTS }}
   OOB_PORTS: ${{ secrets.OOB_PORTS }}
   OOB_PUBLIC_HOST: ${{ secrets.OOB_PUBLIC_HOST }}
@@ -57,8 +57,8 @@ env:
   NEXT_TELEMETRY_DISABLED: "1"
   # 前后端分离：前端在 Cloudflare Pages，API 在 Tunnel 域名下，属跨域请求。
   # 只回显白名单来源，不放行 *；未配置时后端退化为「仅同源」。
-  # 不写默认值——本文件是公开的，来源域名属于基础设施信息，只放 Variables。
-  RUOYI_ALLOWED_ORIGINS: ${{ vars.RUOYI_ALLOWED_ORIGINS }}
+  # 不写默认值——本文件是公开的，来源域名属于基础设施信息，只放 Secrets。
+  RUOYI_ALLOWED_ORIGINS: ${{ secrets.RUOYI_ALLOWED_ORIGINS }}
 
 jobs:
   serve:
@@ -79,22 +79,22 @@ jobs:
       APP_INIT_PASSWORD: ${{ secrets.APP_INIT_PASSWORD }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      APP_LLM_PROVIDER: ${{ vars.APP_LLM_PROVIDER }}
-      APP_LLM_MODEL: ${{ vars.APP_LLM_MODEL }}
-      APP_LLM_BASE_URL: ${{ vars.APP_LLM_BASE_URL }}
-      APP_LLM_PROXY: ${{ vars.APP_LLM_PROXY }}
+      APP_LLM_PROVIDER: ${{ secrets.APP_LLM_PROVIDER }}
+      APP_LLM_MODEL: ${{ secrets.APP_LLM_MODEL }}
+      APP_LLM_BASE_URL: ${{ secrets.APP_LLM_BASE_URL }}
+      APP_LLM_PROXY: ${{ secrets.APP_LLM_PROXY }}
       PROXYCAT_TOKEN: ${{ secrets.PROXYCAT_TOKEN }}
       PROXYCAT_PANEL_PORT: ${{ secrets.PROXYCAT_PANEL_PORT }}
       # 代理池本地端口：属于基础设施细节，同样不写死在本文件里
-      PROXYCAT_LOCAL_PORT: ${{ vars.PROXYCAT_LOCAL_PORT }}
+      PROXYCAT_LOCAL_PORT: ${{ secrets.PROXYCAT_LOCAL_PORT }}
       # 面板对外域名：由 Cloudflare Tunnel 的 ingress 指到 127.0.0.1:PROXYCAT_PANEL_PORT
-      PROXYCAT_PANEL_HOST: ${{ vars.PROXYCAT_PANEL_HOST }}
-      # 证据导出钩子：URL 与 token 属于基础设施信息，走 Secret；开关/分片大小走 Variable。
+      PROXYCAT_PANEL_HOST: ${{ secrets.PROXYCAT_PANEL_HOST }}
+      # 证据导出钩子：四项全部走 Secret（公开仓库里 Variables 会明文显示）。
       # 源码只认 1/true/yes，所以把 "on" 归一化为 "1"；其它值原样透传（off 仍为关闭）。
       RUOYI_EVIDENCE_HOOK_URL: ${{ secrets.RUOYI_EVIDENCE_HOOK_URL }}
       RUOYI_EVIDENCE_HOOK_TOKEN: ${{ secrets.RUOYI_EVIDENCE_HOOK_TOKEN }}
-      RUOYI_EVIDENCE_HOOK_ENABLED: ${{ vars.RUOYI_EVIDENCE_HOOK_ENABLED == 'on' && '1' || vars.RUOYI_EVIDENCE_HOOK_ENABLED }}
-      RUOYI_EVIDENCE_HOOK_MAXPART_MB: ${{ vars.RUOYI_EVIDENCE_HOOK_MAXPART_MB }}
+      RUOYI_EVIDENCE_HOOK_ENABLED: ${{ secrets.RUOYI_EVIDENCE_HOOK_ENABLED == 'on' && '1' || secrets.RUOYI_EVIDENCE_HOOK_ENABLED }}
+      RUOYI_EVIDENCE_HOOK_MAXPART_MB: ${{ secrets.RUOYI_EVIDENCE_HOOK_MAXPART_MB }}
 
     steps:
       - name: Validate configuration
@@ -102,9 +102,9 @@ jobs:
           set -uo pipefail
           missing=0
           check() { if [ -z "${!1:-}" ]; then echo "::error::缺少配置 $1 —— $2"; missing=1; fi; }
-          check APP_REPO       "在 Settings→Variables 添加 APP_REPO（源码 owner/repo）"
-          check APP_CMD_PKG      "在 Settings→Variables 添加 APP_CMD_PKG（Go 入口包路径）"
-          check APP_ADMIN_USER   "在 Settings→Variables 添加 APP_ADMIN_USER（管理员用户名）"
+          check APP_REPO       "在 Settings→Secrets 添加 APP_REPO（源码 owner/repo）"
+          check APP_CMD_PKG      "在 Settings→Secrets 添加 APP_CMD_PKG（Go 入口包路径）"
+          check APP_ADMIN_USER   "在 Settings→Secrets 添加 APP_ADMIN_USER（管理员用户名）"
           # FRP/OOB 可选：Web 已走 Cloudflare Tunnel，frp 仅用于 OOB 回连。
           # 未提供时跳过 frpc，后端仍可通过 tunnel 正常服务。
           [ -z "${FRP_SERVER_ADDR:-}" ] && echo "ℹ️ FRP_SERVER_ADDR 未设置 → 跳过 frpc（OOB 不可用，Web 不受影响）"
@@ -133,6 +133,9 @@ jobs:
                    FRP_SERVER_PORT FRP_REMOTE_PORT WEB_ALIAS_PORTS OOB_PORTS APP_LOCAL_PORT \
                    OOB_PUBLIC_HOST PROXYCAT_TOKEN PROXYCAT_PANEL_PORT \
                    RUOYI_EVIDENCE_HOOK_URL RUOYI_EVIDENCE_HOOK_TOKEN \
+                   APP_REF TUNNEL_DOMAIN RUOYI_ALLOWED_ORIGINS \
+                   PROXYCAT_LOCAL_PORT PROXYCAT_PANEL_HOST \
+                   NEXT_PUBLIC_API_BASE NEXT_PUBLIC_SSE_BASE \
                    APP_LLM_BASE_URL APP_LLM_PROXY \
                    EXTERNAL_PG_DSN TUNNEL_TOKEN; do
             val="${!v:-}"
@@ -184,6 +187,11 @@ jobs:
           cache-dependency-path: src/web/package-lock.json
 
       - name: Build static UI
+        # NEXT_PUBLIC_* 会在 npm run build 时被内联进前端 bundle，必须在构建步注入。
+        # 仓库公开，所以它们也从 Variables 迁到 Secrets，构建日志由 Actions 自动打码。
+        env:
+          NEXT_PUBLIC_API_BASE: ${{ secrets.NEXT_PUBLIC_API_BASE }}
+          NEXT_PUBLIC_SSE_BASE: ${{ secrets.NEXT_PUBLIC_SSE_BASE }}
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}/src/web"
@@ -390,7 +398,7 @@ jobs:
           # 面板 token（frp 暴露到公网，必须鉴权）
           sed -i "s|^token = .*|token = ${PROXYCAT_TOKEN}|" "${PC_DIR}/config/config.ini"
           # 代理/面板端口来自配置，不写死（本文件公开）
-          : "${PROXYCAT_LOCAL_PORT:?缺少 Variable PROXYCAT_LOCAL_PORT（代理池本地端口）}"
+          : "${PROXYCAT_LOCAL_PORT:?缺少 Secret PROXYCAT_LOCAL_PORT（代理池本地端口）}"
           sed -i "s|^port = .*|port = ${PROXYCAT_LOCAL_PORT}|" "${PC_DIR}/config/config.ini"
           if [ -n "${PROXYCAT_PANEL_PORT:-}" ]; then
             sed -i "s|^web_port = .*|web_port = ${PROXYCAT_PANEL_PORT}|" "${PC_DIR}/config/config.ini"
