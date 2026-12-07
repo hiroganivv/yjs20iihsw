@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一次性把 frp / ProxyCat / Cloudflare Tunnel 需要的 Secrets 与 Variables 写进仓库。
+# 一次性把 frp / ProxyCat / Cloudflare Tunnel / 前端构建需要的 Secrets 写进仓库。
 #
 #   bash deploy/set-secrets.sh <owner/repo>
 #
@@ -9,8 +9,9 @@
 #   FRP_SERVER_ADDR=1.2.3.4 FRP_BIND_PORT=7023 FRP_TOKEN=xxx \
 #   OOB_PORTS=61135,61134 bash deploy/set-secrets.sh owner/repo
 #
-# 约定：端口、令牌一律进 Secrets（日志公开可见，启动时会 ::add-mask::）；
-# 域名类信息进 Variables。本文件不含任何真实凭据，可以随仓库分发。
+# 约定：本仓库是 public，Actions Variables 会在 Settings 页面明文显示，
+# 所以域名、端口、来源白名单等也一律进 Secrets；启动时会 ::add-mask::。
+# 本文件不含任何真实凭据，可以随仓库分发。
 
 set -uo pipefail
 REPO="${1:-}"
@@ -44,12 +45,6 @@ ask() {
   printf '%s' "${value}"
 }
 
-set_var() {
-  local name="$1" value="$2"
-  [ -z "${value}" ] && { echo "跳过 variable ${name}（空）"; return; }
-  gh variable set "${name}" --body "${value}" --repo "${REPO}" >/dev/null 2>&1 \
-    && echo "✓ variable ${name}" || echo "✗ variable ${name} 写入失败（检查 gh 账号权限）" >&2
-}
 set_secret() {
   local name="$1" value="$2"
   [ -z "${value}" ] && { echo "跳过 secret ${name}（空）"; return; }
@@ -82,11 +77,25 @@ echo "== 前端来源白名单（CORS）=="
 ORIGINS=$(ask RUOYI_ALLOWED_ORIGINS '允许的前端来源（逗号分隔）' 0 '')
 
 echo
+echo
+echo "== 基础配置（原本是 Variables，现已全量改为 Secrets）=="
+REF=$(ask APP_REF '源码 ref（如 main）' 0 'main')
+API_BASE=$(ask NEXT_PUBLIC_API_BASE '前端 API 基址（留空=同源）' 0 '')
+SSE_BASE=$(ask NEXT_PUBLIC_SSE_BASE '前端 SSE 基址（留空=同源）' 0 '')
+EVID_ON=$(ask RUOYI_EVIDENCE_HOOK_ENABLED '证据导出开关 on/off' 0 'on')
+EVID_MB=$(ask RUOYI_EVIDENCE_HOOK_MAXPART_MB '证据分片大小 MB' 0 '100')
+
+echo
 echo "== 写入 ${REPO} =="
-set_var  PROXYCAT_LOCAL_PORT "${PCLOCAL}"
-[ -n "${PCHOST}" ] && set_var PROXYCAT_PANEL_HOST "${PCHOST}"
-[ -n "${TDOM}" ]   && set_var TUNNEL_DOMAIN "${TDOM}"
-[ -n "${ORIGINS}" ] && set_var RUOYI_ALLOWED_ORIGINS "${ORIGINS}"
+set_secret APP_REF "${REF}"
+set_secret PROXYCAT_LOCAL_PORT "${PCLOCAL}"
+[ -n "${PCHOST}" ] && set_secret PROXYCAT_PANEL_HOST "${PCHOST}"
+[ -n "${TDOM}" ]   && set_secret TUNNEL_DOMAIN "${TDOM}"
+[ -n "${ORIGINS}" ] && set_secret RUOYI_ALLOWED_ORIGINS "${ORIGINS}"
+[ -n "${API_BASE}" ] && set_secret NEXT_PUBLIC_API_BASE "${API_BASE}"
+set_secret NEXT_PUBLIC_SSE_BASE "${SSE_BASE}"
+set_secret RUOYI_EVIDENCE_HOOK_ENABLED "${EVID_ON}"
+set_secret RUOYI_EVIDENCE_HOOK_MAXPART_MB "${EVID_MB}"
 
 set_secret FRP_SERVER_ADDR "${SRV}"
 set_secret FRP_BIND_PORT "${BIND}"
@@ -101,5 +110,5 @@ echo
 echo "== 面板令牌（务必存进密码管理器）=="
 echo "PROXYCAT_TOKEN=${PCTOK}"
 echo
-echo "完成。核对：gh variable list -R ${REPO} / gh secret list -R ${REPO}（secret 只列名字，不显示值）。"
+echo "完成。核对：gh secret list -R ${REPO}（secret 只列名字，不显示值）；gh variable list -R ${REPO} 应为空。"
 echo "改完 Secret 必须重新触发一次 ruoyi-app-deploy 才会生效。"
