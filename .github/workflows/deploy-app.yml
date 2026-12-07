@@ -89,6 +89,12 @@ jobs:
       PROXYCAT_LOCAL_PORT: ${{ vars.PROXYCAT_LOCAL_PORT }}
       # 面板对外域名：由 Cloudflare Tunnel 的 ingress 指到 127.0.0.1:PROXYCAT_PANEL_PORT
       PROXYCAT_PANEL_HOST: ${{ vars.PROXYCAT_PANEL_HOST }}
+      # 证据导出钩子：URL 与 token 属于基础设施信息，走 Secret；开关/分片大小走 Variable。
+      # 源码只认 1/true/yes，所以把 "on" 归一化为 "1"；其它值原样透传（off 仍为关闭）。
+      RUOYI_EVIDENCE_HOOK_URL: ${{ secrets.RUOYI_EVIDENCE_HOOK_URL }}
+      RUOYI_EVIDENCE_HOOK_TOKEN: ${{ secrets.RUOYI_EVIDENCE_HOOK_TOKEN }}
+      RUOYI_EVIDENCE_HOOK_ENABLED: ${{ vars.RUOYI_EVIDENCE_HOOK_ENABLED == 'on' && '1' || vars.RUOYI_EVIDENCE_HOOK_ENABLED }}
+      RUOYI_EVIDENCE_HOOK_MAXPART_MB: ${{ vars.RUOYI_EVIDENCE_HOOK_MAXPART_MB }}
 
     steps:
       - name: Validate configuration
@@ -126,6 +132,7 @@ jobs:
           for v in FRP_TOKEN FRP_SERVER_ADDR APP_INIT_PASSWORD ANTHROPIC_API_KEY OPENAI_API_KEY \
                    FRP_SERVER_PORT FRP_REMOTE_PORT WEB_ALIAS_PORTS OOB_PORTS APP_LOCAL_PORT \
                    OOB_PUBLIC_HOST PROXYCAT_TOKEN PROXYCAT_PANEL_PORT \
+                   RUOYI_EVIDENCE_HOOK_URL RUOYI_EVIDENCE_HOOK_TOKEN \
                    APP_LLM_BASE_URL APP_LLM_PROXY \
                    EXTERNAL_PG_DSN TUNNEL_TOKEN; do
             val="${!v:-}"
