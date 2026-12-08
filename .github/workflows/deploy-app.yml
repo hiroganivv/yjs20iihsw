@@ -622,6 +622,17 @@ jobs:
           fi
           curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || true
 
+      - name: Debug local task visibility
+        if: steps.localdb.outcome == 'success'
+        continue-on-error: true
+        run: |
+          echo "=== app 看到的 DSN ==="
+          python3 -c 'import os,urllib.parse;u=urllib.parse.urlparse(os.environ["RUOYI_PG_DSN"]);print("host=%s port=%s db=%s"%(u.hostname,u.port,u.path.lstrip("/")))'
+          echo "=== 本地 tasks 计数 ==="
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -Atc             "select current_database(), count(*) from tasks"
+          echo "=== app-server.log 中的 manager/schema 行 ==="
+          grep -E "\[manager\]|reloaded|数据库来源|apply schema" /tmp/app-server.log | tail -20 || true
+
       - name: Auto-init admin password (first deploy)
         run: |
           set -uo pipefail
