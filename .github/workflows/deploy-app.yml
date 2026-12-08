@@ -439,10 +439,25 @@ jobs:
           echo "✓ ProxyCat 就绪（代理端口 ${PROXYCAT_LOCAL_PORT}，面板端口 ${PROXYCAT_PANEL_PORT:-未启用}）"
 
       - name: Start local PostgreSQL and logical replication
+        id: localdb
         if: inputs.db_mode != 'remote'
+        continue-on-error: true
         run: |
           set -euo pipefail
           echo "=== 本地临时库：初始化 ==="
+          # 远程是 PG18，容器里的客户端版本/退出行为不好排查，改用 runner 上的 PG18 客户端
+          if ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -q '18\.'; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+              https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+              | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client-18
+          fi
+          pg_dump --version
+
           LOCAL_PG_PW=$(openssl rand -hex 16)
           echo "::add-mask::${LOCAL_PG_PW}"
           echo "LOCAL_PG_PW=${LOCAL_PG_PW}" >> "$GITHUB_ENV"
@@ -450,8 +465,25 @@ jobs:
           echo "::add-mask::${LOCAL_DSN}"
           echo "LOCAL_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
 
+          # 失败时把远程订阅清掉，避免它继续指向已经消失的本地发布端；
+          # 步骤本身 continue-on-error，app 会退回远程库继续服务。
+          cleanup() {
+            rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 >/dev/null 2>&1 <<'SQL' || true
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SQL
+            fi
+          }
+          trap cleanup EXIT
+
           # 1) 先停掉上一轮的订阅，避免它继续向已消失的本地发布端重试
-          docker run --rm --network host -i postgres:18 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
           SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
           WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
           SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
@@ -462,8 +494,8 @@ jobs:
 
           # 2) 从远程库做一次一致性种子（2GB 级，几十秒到几分钟）
           echo "=== 从远程库导出种子 ==="
-          docker run --rm --network host -v /tmp:/tmp postgres:18 \
-            pg_dump --no-owner --no-acl --format=custom \
+          pg_dump --no-owner --no-acl --format=custom --verbose \
+            --lock-wait-timeout=120s \
             --file=/tmp/ruoyi-seed.dump "$REMOTE_PG_DSN"
 
           # 3) 起本地 PG（wal_level=logical 供订阅使用）
@@ -481,30 +513,29 @@ jobs:
             -c max_replication_slots=10 \
             -c listen_addresses='*' >/dev/null
           for i in $(seq 1 60); do
-            if docker exec ruoyi-local-pg pg_isready -U ruoyi -d ruoyi >/dev/null 2>&1; then break; fi
+            if pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          docker exec ruoyi-local-pg pg_isready -U ruoyi -d ruoyi
+          pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi
 
           # 4) 恢复种子
           echo "=== 恢复种子到本地库 ==="
-          docker run --rm --network host -v /tmp:/tmp postgres:18 \
-            pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
+          pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
             --dbname="${LOCAL_DSN}" /tmp/ruoyi-seed.dump
 
           # 5) 发布端：publication + 复制权限
-          docker exec -i ruoyi-local-pg psql -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
           DROP PUBLICATION IF EXISTS ruoyi_pub;
           CREATE PUBLICATION ruoyi_pub FOR ALL TABLES;
           SQL
           # 本地 pg_hba 放行回环的 replication 连接
           docker exec ruoyi-local-pg bash -c \
             'grep -q "^host replication all 127.0.0.1/32" "$PGDATA/pg_hba.conf" || echo "host replication all 127.0.0.1/32 scram-sha-256" >> "$PGDATA/pg_hba.conf"'
-          docker exec ruoyi-local-pg psql -U ruoyi -d postgres -c "select pg_reload_conf();" >/dev/null
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d postgres -c "select pg_reload_conf();" >/dev/null
 
           # 6) 远程订阅：通过 pg.monoi.us.ci -> pg-access -> 本地 5432
           echo "=== 在远程库建立订阅 ==="
-          docker run --rm --network host -i postgres:18 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
           CREATE SUBSCRIPTION ruoyi_local_sub
             CONNECTION 'host=127.0.0.1 port=15432 dbname=ruoyi user=ruoyi password=${LOCAL_PG_PW} sslmode=disable'
             PUBLICATION ruoyi_pub
@@ -514,8 +545,8 @@ jobs:
           # 7) 等订阅进入 streaming，再让 app 连本地库
           ok=0
           for i in $(seq 1 90); do
-            n=$(docker exec ruoyi-local-pg psql "$REMOTE_PG_DSN" -Atc \
-              "select count(*) from pg_stat_subscription where subname='ruoyi_local_sub' and pid is not null" 2>/dev/null || echo 0)
+            n=$(PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -Atc \
+              "select count(*) from pg_stat_replication where application_name='ruoyi_local_sub' and state='streaming'" 2>/dev/null || echo 0)
             if [ "${n}" = "1" ]; then ok=1; break; fi
             sleep 2
           done
@@ -525,6 +556,10 @@ jobs:
           echo "APP_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
           echo "RUOYI_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
           echo "✓ 本地 PG 就绪，远程订阅已进入 streaming"
+
+      - name: Report local DB fallback
+        if: steps.localdb.outcome == 'failure'
+        run: echo "::warning::本地库初始化失败，本轮已回退远程库；查看上一步日志"
 
       - name: Preflight database write permission
         run: |
