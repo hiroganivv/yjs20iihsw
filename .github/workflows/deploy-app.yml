@@ -20,6 +20,12 @@ on:
         required: false
         default: ""
         type: string
+      db_mode:
+        description: "local=runner 临时库（秒级逻辑复制）/ remote=直连远程库（回退）"
+        required: false
+        type: choice
+        options: [local, remote]
+        default: local
   # 定时触发已移除：非 successor 轮会顶掉正在服务的接棒轮。
   # 续期交给「接棒轮(successor=true)」自维持。
   push:
@@ -73,6 +79,9 @@ jobs:
       TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
       # Fixed external PostgreSQL (no local service, no cache/backup).
       APP_PG_DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+      # 远程库只用于种子/订阅；本地临时库才是 app 的读写库。
+      REMOTE_PG_DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+      DB_MODE: ${{ inputs.db_mode || 'local' }}
       APP_SKILL_DIR: ${{ github.workspace }}/src/skills
       FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
       FRP_SERVER_PORT: ${{ secrets.FRP_BIND_PORT }}
@@ -137,7 +146,7 @@ jobs:
                    PROXYCAT_LOCAL_PORT PROXYCAT_PANEL_HOST \
                    NEXT_PUBLIC_API_BASE NEXT_PUBLIC_SSE_BASE \
                    APP_LLM_BASE_URL APP_LLM_PROXY \
-                   EXTERNAL_PG_DSN TUNNEL_TOKEN; do
+                   EXTERNAL_PG_DSN REMOTE_PG_DSN TUNNEL_TOKEN; do
             val="${!v:-}"
             [ -n "${val}" ] && echo "::add-mask::${val}"
           done
@@ -428,6 +437,94 @@ jobs:
             done
           fi
           echo "✓ ProxyCat 就绪（代理端口 ${PROXYCAT_LOCAL_PORT}，面板端口 ${PROXYCAT_PANEL_PORT:-未启用}）"
+
+      - name: Start local PostgreSQL and logical replication
+        if: inputs.db_mode != 'remote'
+        run: |
+          set -euo pipefail
+          echo "=== 本地临时库：初始化 ==="
+          LOCAL_PG_PW=$(openssl rand -hex 16)
+          echo "::add-mask::${LOCAL_PG_PW}"
+          echo "LOCAL_PG_PW=${LOCAL_PG_PW}" >> "$GITHUB_ENV"
+          LOCAL_DSN="postgres://ruoyi:${LOCAL_PG_PW}@127.0.0.1:5432/ruoyi?sslmode=disable"
+          echo "::add-mask::${LOCAL_DSN}"
+          echo "LOCAL_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+
+          # 1) 先停掉上一轮的订阅，避免它继续向已消失的本地发布端重试
+          docker run --rm --network host -i postgres:18 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub SET (slot_name = NONE)'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SELECT 'DROP SUBSCRIPTION ruoyi_local_sub'
+          WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
+          SQL
+
+          # 2) 从远程库做一次一致性种子（2GB 级，几十秒到几分钟）
+          echo "=== 从远程库导出种子 ==="
+          docker run --rm --network host -v /tmp:/tmp postgres:18 \
+            pg_dump --no-owner --no-acl --format=custom \
+            --file=/tmp/ruoyi-seed.dump "$REMOTE_PG_DSN"
+
+          # 3) 起本地 PG（wal_level=logical 供订阅使用）
+          mkdir -p "${GITHUB_WORKSPACE}/.localpg"
+          docker rm -f ruoyi-local-pg >/dev/null 2>&1 || true
+          docker run -d --name ruoyi-local-pg \
+            -e POSTGRES_USER=ruoyi \
+            -e POSTGRES_PASSWORD="${LOCAL_PG_PW}" \
+            -e POSTGRES_DB=ruoyi \
+            -p 127.0.0.1:5432:5432 \
+            -v "${GITHUB_WORKSPACE}/.localpg:/var/lib/postgresql/data" \
+            postgres:18 \
+            -c wal_level=logical \
+            -c max_wal_senders=10 \
+            -c max_replication_slots=10 \
+            -c listen_addresses='*' >/dev/null
+          for i in $(seq 1 60); do
+            if docker exec ruoyi-local-pg pg_isready -U ruoyi -d ruoyi >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec ruoyi-local-pg pg_isready -U ruoyi -d ruoyi
+
+          # 4) 恢复种子
+          echo "=== 恢复种子到本地库 ==="
+          docker run --rm --network host -v /tmp:/tmp postgres:18 \
+            pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
+            --dbname="${LOCAL_DSN}" /tmp/ruoyi-seed.dump
+
+          # 5) 发布端：publication + 复制权限
+          docker exec -i ruoyi-local-pg psql -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
+          DROP PUBLICATION IF EXISTS ruoyi_pub;
+          CREATE PUBLICATION ruoyi_pub FOR ALL TABLES;
+          SQL
+          # 本地 pg_hba 放行回环的 replication 连接
+          docker exec ruoyi-local-pg bash -c \
+            'grep -q "^host replication all 127.0.0.1/32" "$PGDATA/pg_hba.conf" || echo "host replication all 127.0.0.1/32 scram-sha-256" >> "$PGDATA/pg_hba.conf"'
+          docker exec ruoyi-local-pg psql -U ruoyi -d postgres -c "select pg_reload_conf();" >/dev/null
+
+          # 6) 远程订阅：通过 pg.monoi.us.ci -> pg-access -> 本地 5432
+          echo "=== 在远程库建立订阅 ==="
+          docker run --rm --network host -i postgres:18 psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
+          CREATE SUBSCRIPTION ruoyi_local_sub
+            CONNECTION 'host=127.0.0.1 port=15432 dbname=ruoyi user=ruoyi password=${LOCAL_PG_PW} sslmode=disable'
+            PUBLICATION ruoyi_pub
+            WITH (copy_data = false, create_slot = true, enabled = true);
+          SQL
+
+          # 7) 等订阅进入 streaming，再让 app 连本地库
+          ok=0
+          for i in $(seq 1 90); do
+            n=$(docker exec ruoyi-local-pg psql "$REMOTE_PG_DSN" -Atc \
+              "select count(*) from pg_stat_subscription where subname='ruoyi_local_sub' and pid is not null" 2>/dev/null || echo 0)
+            if [ "${n}" = "1" ]; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::error::远程订阅未进入 streaming"; exit 1; }
+
+          # 8) app / preflight 都切到本地库
+          echo "APP_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+          echo "RUOYI_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
+          echo "✓ 本地 PG 就绪，远程订阅已进入 streaming"
 
       - name: Preflight database write permission
         run: |
