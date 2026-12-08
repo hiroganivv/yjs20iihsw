@@ -1,0 +1,54 @@
+name: db-diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+    steps:
+      - name: Mask
+        run: |
+          set -uo pipefail
+          echo "::add-mask::${DSN}"
+          python3 -c 'import os,sys;from urllib.parse import urlparse;u=urlparse(os.environ["DSN"]);[print("::add-mask::"+p) for p in (u.hostname,u.password,str(u.port or "")) if p]'
+
+      - name: Install PostgreSQL 18 client
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          psql --version
+          pg_dump --version
+
+      - name: Connect and inspect
+        run: |
+          set -uo pipefail
+          psql "$DSN" -Atc "select current_database(), current_user, current_setting('server_version')" || true
+          psql "$DSN" -Atc "select pg_size_pretty(pg_database_size(current_database()))" || true
+
+      - name: Dump schema only
+        run: |
+          set -uo pipefail
+          time pg_dump --no-owner --no-acl --schema-only --file=/tmp/schema.sql "$DSN"
+          wc -l /tmp/schema.sql
+
+      - name: Dump full database
+        run: |
+          set -uo pipefail
+          time pg_dump --no-owner --no-acl --format=custom --verbose \
+            --lock-wait-timeout=120s \
+            --file=/tmp/seed.dump "$DSN"
+          ls -lh /tmp/seed.dump
