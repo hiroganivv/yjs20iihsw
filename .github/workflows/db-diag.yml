@@ -37,4 +37,6 @@ jobs:
           set -uo pipefail
           psql "$DSN" -Atc "select current_database(), current_user, pg_size_pretty(pg_database_size(current_database()))"
           psql "$DSN" -Atc "select 'tasks', count(*) from tasks union all select 'task_archives', count(*) from task_archives union all select 'assets', count(*) from assets union all select 'conversations', count(*) from conversations" || true
+          psql "$DSN" -Atc "select status, count(*), count(deleted_at), count(archived_at) from tasks group by 1 order by 2 desc" || true
+          psql "$DSN" -Atc "select id, status, deleted_at is not null as deleted, archived_at is not null as archived from tasks order by id desc limit 8" || true
           psql "$DSN" -Atc "select datname, pg_size_pretty(pg_database_size(datname)) from pg_database where datistemplate=false order by pg_database_size(datname) desc" || true
