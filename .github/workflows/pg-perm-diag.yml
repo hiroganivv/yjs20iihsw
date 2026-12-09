@@ -1,0 +1,24 @@
+name: pg-perm-diag
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check remote PG role & subscription privileges
+        env:
+          DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq postgresql-client-18 >/dev/null 2>&1
+          echo "=== current_user / superuser ==="
+          psql "$DSN" -Atc "select current_user, current_database(), current_setting('server_version'), (select rolsuper from pg_roles where rolname=current_user), (select rolcreatedb from pg_roles where rolname=current_user), (select rolcreaterole from pg_roles where rolname=current_user)"
+          echo "=== pg_create_subscription 成员关系 ==="
+          psql "$DSN" -Atc "select pg_has_role(current_user,'pg_create_subscription','MEMBER'), pg_has_role(current_user,'pg_create_subscription','USABLE')"
+          echo "=== 角色列表（关键角色）==="
+          psql "$DSN" -Atc "select rolname,rolsuper,rolcreaterole from pg_roles where rolname in ('postgres',current_user,'pg_create_subscription') order by 1"
+          echo "=== 现有订阅 ==="
+          psql "$DSN" -Atc "select subname,subenabled from pg_subscription" 2>&1 | head -10
