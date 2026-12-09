@@ -563,6 +563,18 @@ jobs:
 
           # 6) 远程订阅：通过 pg.monoi.us.ci -> pg-access -> 本地 5432
           echo "=== 在远程库建立订阅 ==="
+          # PG16+ 起 CREATE SUBSCRIPTION 需要 pg_create_subscription 角色权限，
+          # 即使 superuser 也可能需要显式拥有。先补齐再建订阅（容错：已拥有则跳过）。
+          psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT pg_has_role(current_user, 'pg_create_subscription', 'MEMBER') THEN
+              GRANT pg_create_subscription TO CURRENT_USER;
+            END IF;
+          EXCEPTION WHEN OTHERS THEN
+            RAISE NOTICE 'grant pg_create_subscription skipped: %', SQLERRM;
+          END $$;
+          SQL
           psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=1 <<SQL
           CREATE SUBSCRIPTION ruoyi_local_sub
             CONNECTION 'host=127.0.0.1 port=15432 dbname=ruoyi user=ruoyi password=${LOCAL_PG_PW} sslmode=disable'
