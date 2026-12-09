@@ -1,0 +1,36 @@
+name: seq-diag
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare sequence vs max(id) on remote
+        env:
+          DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq postgresql-client-18 >/dev/null 2>&1
+          psql "$DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          \pset pager off
+          WITH s AS (
+            SELECT c.relname AS tbl, a.attname AS col,
+                   pg_get_serial_sequence(quote_ident(c.relname), a.attname) AS seq
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_attribute a ON a.attrelid=c.oid
+            WHERE c.relkind='r' AND n.nspname='public' AND a.attnum>0
+              AND NOT a.attisdropped
+              AND pg_get_serial_sequence(quote_ident(c.relname), a.attname) IS NOT NULL
+          )
+          SELECT tbl, col, seq,
+                 (SELECT last_value FROM pg_sequences WHERE schemaname='public' AND sequencename=split_part(seq,'.',2)) AS seq_last
+          FROM s ORDER BY tbl LIMIT 20;
+          SQL
+          echo "=== 抽查三张报错表 ==="
+          for t in llm_usage tool_usage exploration_nodes; do
+            psql "$DSN" -Atc "select '$t', (select max(id) from $t), (select last_value from ${t}_id_seq)" 2>&1 | head -2
+          done
