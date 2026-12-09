@@ -499,24 +499,47 @@ jobs:
             --file=/tmp/ruoyi-seed.dump "$REMOTE_PG_DSN"
 
           # 3) 起本地 PG（wal_level=logical 供订阅使用）
-          mkdir -p "${GITHUB_WORKSPACE}/.localpg"
+          # 关键修复：
+          #  a) 不挂载宿主目录——postgres 容器以 UID 999 运行，runner workspace 属主是
+          #     UID 1001，挂载会导致 PGDATA 初始化权限偶发失败（表现为容器起来但不监听）。
+          #     本地库每轮从远程种子重建，本就不需要宿主持久化，用匿名卷即可。
+          #  b) runner 预装的 postgresql 服务可能占着 5432，先停掉。
+          #  c) 保留 docker run / logs 输出，失败时能定位。
+          sudo systemctl stop postgresql >/dev/null 2>&1 || true
+          sudo pkill -f 'postgres.*5432' >/dev/null 2>&1 || true
+          if sudo ss -lnt 2>/dev/null | grep -q ':5432 '; then
+            echo "::warning::5432 仍被占用，尝试继续使用容器映射"
+            sudo ss -lntp 2>/dev/null | grep ':5432 ' || true
+          fi
           docker rm -f ruoyi-local-pg >/dev/null 2>&1 || true
           docker run -d --name ruoyi-local-pg \
             -e POSTGRES_USER=ruoyi \
             -e POSTGRES_PASSWORD="${LOCAL_PG_PW}" \
             -e POSTGRES_DB=ruoyi \
             -p 127.0.0.1:5432:5432 \
-            -v "${GITHUB_WORKSPACE}/.localpg:/var/lib/postgresql/data" \
             postgres:18 \
             -c wal_level=logical \
             -c max_wal_senders=10 \
             -c max_replication_slots=10 \
-            -c listen_addresses='*' >/dev/null
-          for i in $(seq 1 60); do
-            if pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi >/dev/null 2>&1; then break; fi
+            -c listen_addresses='*' > /tmp/localpg-run.log 2>&1 || {
+              echo "::error::本地 PG 容器启动失败"; cat /tmp/localpg-run.log; exit 1; }
+
+          ready=0
+          for i in $(seq 1 90); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi >/dev/null 2>&1; then ready=1; break; fi
+            if ! docker ps --format '{{.Names}}' | grep -q '^ruoyi-local-pg$'; then
+              echo "::error::本地 PG 容器已退出"; docker logs --tail 60 ruoyi-local-pg 2>&1; exit 1
+            fi
             sleep 2
           done
-          pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi
+          if [ "${ready}" -ne 1 ]; then
+            echo "::error::本地 PG 180s 内未就绪"
+            echo "=== docker ps ==="; docker ps -a --filter name=ruoyi-local-pg
+            echo "=== docker logs ==="; docker logs --tail 100 ruoyi-local-pg 2>&1 || true
+            echo "=== port 5432 ==="; sudo ss -lntp 2>/dev/null | grep ':5432 ' || true
+            exit 1
+          fi
+          echo "✓ 本地 PG 已监听 5432（第 ${i} 次探测）"
 
           # 4) 恢复种子
           echo "=== 恢复种子到本地库 ==="
