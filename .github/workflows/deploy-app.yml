@@ -551,6 +551,38 @@ jobs:
           pg_restore --no-owner --no-acl --single-transaction --exit-on-error \
             --dbname="${LOCAL_DSN}" /tmp/ruoyi-seed.dump
 
+          # 4.5) 重置全部序列（关键！）
+          # 逻辑复制只复制数据行，不推进订阅端的 sequence。远程库长期被动接收
+          # 本地写入，它自己的 sequence 停留在很早的位置；从远程 pg_dump 恢复出来的
+          # sequence 值远落后于表里实际 max(id)，本地再写入就会撞
+          # duplicate key value violates unique constraint "xxx_pkey"。
+          # 这里按每张表的 max(id) 重新 setval，一次覆盖所有 BIGSERIAL 表。
+          echo "=== 重置序列到 max(id)+1 ==="
+          PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            r record;
+            maxid bigint;
+          BEGIN
+            FOR r IN
+              SELECT c.relname AS tbl, a.attname AS col,
+                     pg_get_serial_sequence(quote_ident(c.relname), a.attname) AS seq
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_attribute a ON a.attrelid = c.oid
+              WHERE c.relkind = 'r'
+                AND n.nspname = 'public'
+                AND a.attnum > 0
+                AND NOT a.attisdropped
+                AND pg_get_serial_sequence(quote_ident(c.relname), a.attname) IS NOT NULL
+            LOOP
+              EXECUTE format('SELECT COALESCE(max(%I), 0) FROM %I', r.col, r.tbl) INTO maxid;
+              PERFORM setval(r.seq, GREATEST(maxid, 1), maxid > 0);
+            END LOOP;
+          END $$;
+          SQL
+          echo "✓ 序列已对齐"
+
           # 5) 发布端：publication + 复制权限
           PGPASSWORD="${LOCAL_PG_PW}" psql -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi -v ON_ERROR_STOP=1 <<'SQL'
           DROP PUBLICATION IF EXISTS ruoyi_pub;
