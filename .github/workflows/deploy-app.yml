@@ -445,6 +445,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== 本地临时库：初始化 ==="
+          echo "LOCALDB_FAIL_REASON=未捕获" >> "$GITHUB_ENV"
           # 远程是 PG18，容器里的客户端版本/退出行为不好排查，改用 runner 上的 PG18 客户端
           if ! command -v pg_dump >/dev/null 2>&1 || ! pg_dump --version | grep -q '18\.'; then
             sudo install -d /usr/share/postgresql-common/pgdg
@@ -470,6 +471,7 @@ jobs:
           cleanup() {
             rc=$?
             if [ "${rc}" -ne 0 ]; then
+              echo "LOCALDB_FAIL_REASON=步骤异常退出 rc=${rc}（检查上方最后的命令输出）" >> "$GITHUB_ENV"
               psql "$REMOTE_PG_DSN" -v ON_ERROR_STOP=0 >/dev/null 2>&1 <<'SQL' || true
           SELECT 'ALTER SUBSCRIPTION ruoyi_local_sub DISABLE'
           WHERE EXISTS (SELECT 1 FROM pg_subscription WHERE subname='ruoyi_local_sub')\gexec
@@ -522,17 +524,20 @@ jobs:
             -c max_wal_senders=10 \
             -c max_replication_slots=10 \
             -c listen_addresses='*' > /tmp/localpg-run.log 2>&1 || {
+              echo "LOCALDB_FAIL_REASON=容器启动失败: $(tail -3 /tmp/localpg-run.log)" >> "$GITHUB_ENV"
               echo "::error::本地 PG 容器启动失败"; cat /tmp/localpg-run.log; exit 1; }
 
           ready=0
           for i in $(seq 1 90); do
             if pg_isready -h 127.0.0.1 -p 5432 -U ruoyi -d ruoyi >/dev/null 2>&1; then ready=1; break; fi
             if ! docker ps --format '{{.Names}}' | grep -q '^ruoyi-local-pg$'; then
+              echo "LOCALDB_FAIL_REASON=容器已退出: $(docker logs --tail 5 ruoyi-local-pg 2>&1 | tr '\n' ' ')" >> "$GITHUB_ENV"
               echo "::error::本地 PG 容器已退出"; docker logs --tail 60 ruoyi-local-pg 2>&1; exit 1
             fi
             sleep 2
           done
           if [ "${ready}" -ne 1 ]; then
+            echo "LOCALDB_FAIL_REASON=180s未就绪: ps=$(docker ps -a --filter name=ruoyi-local-pg --format '{{.Status}}') logs=$(docker logs --tail 8 ruoyi-local-pg 2>&1 | tr '\n' ' ')" >> "$GITHUB_ENV"
             echo "::error::本地 PG 180s 内未就绪"
             echo "=== docker ps ==="; docker ps -a --filter name=ruoyi-local-pg
             echo "=== docker logs ==="; docker logs --tail 100 ruoyi-local-pg 2>&1 || true
@@ -573,7 +578,9 @@ jobs:
             if [ "${n}" = "1" ]; then ok=1; break; fi
             sleep 2
           done
-          [ "${ok}" -eq 1 ] || { echo "::error::远程订阅未进入 streaming"; exit 1; }
+          [ "${ok}" -eq 1 ] || {
+            echo "LOCALDB_FAIL_REASON=远程订阅未进入streaming（检查 pg-access/隧道/publisher）" >> "$GITHUB_ENV"
+            echo "::error::远程订阅未进入 streaming"; exit 1; }
 
           # 8) app / preflight 都切到本地库
           echo "APP_PG_DSN=${LOCAL_DSN}" >> "$GITHUB_ENV"
@@ -582,7 +589,21 @@ jobs:
 
       - name: Report local DB fallback
         if: steps.localdb.outcome == 'failure'
-        run: echo "::warning::本地库初始化失败，本轮已回退远程库；查看上一步日志"
+        env:
+          FAIL_REASON: ${{ env.LOCALDB_FAIL_REASON }}
+        run: |
+          echo "::warning::本地库初始化失败，本轮已回退远程库"
+          echo "=== 失败原因诊断 ==="
+          echo "${FAIL_REASON:-（未捕获到标记，查看上一步日志）}"
+          echo "::group::失败原因（job summary）"
+          {
+            echo "### 本地库回退诊断"
+            echo ""
+            echo '```'
+            echo "${FAIL_REASON:-unknown}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::endgroup::"
 
       - name: Preflight database write permission
         run: |
