@@ -1,0 +1,29 @@
+name: api-diag
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sample tasks API 15x
+        env:
+          USER: ${{ secrets.APP_ADMIN_USER }}
+          PASS: ${{ secrets.APP_INIT_PASSWORD }}
+          BASE: https://ruoyi-api.monoi.us.ci
+        run: |
+          set -uo pipefail
+          LOGIN=$(curl -sS -m 20 -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' -d "{\"username\":\"$USER\",\"password\":\"$PASS\"}")
+          TOKEN=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('token',''))" "$LOGIN" 2>/dev/null || echo '')
+          [ -z "$TOKEN" ] && { echo "login failed"; exit 1; }
+          echo "=== 15 次采样 (间隔 3s) ==="
+          for i in $(seq 1 15); do
+            R=$(curl -sS -m 25 "$BASE/api/tasks?limit=1" -H "Authorization: Bearer $TOKEN" -w '|%{http_code}|%{time_total}')
+            CODE=$(echo "$R" | awk -F'|' '{print $(NF-1)}')
+            T=$(echo "$R" | awk -F'|' '{print $NF}')
+            DATA=$(echo "$R" | sed 's/|[^|]*|[^|]*$//')
+            TOTAL=$(python3 -c "import json,sys;d=json.loads(sys.argv[1]);print(d.get('total','?'))" "$DATA" 2>/dev/null || echo ERR)
+            echo "sample $i: http=$CODE total=$TOTAL time=${T}s"
+            sleep 3
+          done
