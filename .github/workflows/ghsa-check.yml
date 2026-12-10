@@ -1,0 +1,29 @@
+name: ghsa-check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  v:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger sync and compare quota
+        env:
+          USER: ${{ secrets.APP_ADMIN_USER }}
+          PASS: ${{ secrets.APP_INIT_PASSWORD }}
+          BASE: https://ruoyi-api.monoi.us.ci
+          PAT: ${{ secrets.GH_API_TOKEN }}
+        run: |
+          set -uo pipefail
+          echo "=== 触发前配额 ==="
+          curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/rate_limit | jq -r '.resources.core | "limit=\(.limit) remaining=\(.remaining)"'
+          TOKEN=$(curl -sS -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' -d "{\"username\":\"$USER\",\"password\":\"$PASS\"}" | jq -r .token)
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then echo "login failed"; exit 1; fi
+          echo "=== 登录成功，触发同步 ==="
+          curl -sS -X POST "$BASE/api/vulnintel/sync" -H "Authorization: Bearer $TOKEN" -w "\nHTTP=%{http_code}\n"
+          echo "=== 等 75s ==="
+          sleep 75
+          echo "=== 触发后配额 ==="
+          curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/rate_limit | jq -r '.resources.core | "limit=\(.limit) remaining=\(.remaining)"'
+          echo "=== 同步状态 ==="
+          curl -sS "$BASE/api/vulnintel/status" -H "Authorization: Bearer $TOKEN" | jq -c '{enabled, ghsa: .counts.ghsa, cves: .counts.cves, token_set: .config.github_token_set}'
