@@ -674,8 +674,11 @@ jobs:
         # 4 vCPU 上 7-11 tok/s 足够：单块 3 节点约 1500-3000 token，pp+tg 合计 1-2 分钟，
         # 远低于 1200s 超时。
         #
-        # -c 16384 而非 32K：32K 的 KV cache 要 4.7GB，实测把 server 启动拖到 3 分钟，
-        # 期间 app 的压缩请求全部 connection refused。16K 的 KV cache 只要 2.4GB，启动快一倍。
+        # -c 32768 -np 2：ruoyi-vs 的 compactionSubConcurrency=4，会同时发 4 个子块请求。
+        # llama.cpp 的 -c 是「总 context」，-np 个槽平分，所以 -c 32768 -np 2 = 每槽 16K，
+        # 与单槽 16K 时单请求能力一致，但能并行 2 个请求，把排队延迟减半。
+        # 实测 -np 1 时 4 路请求抢 1 个槽，海量积压导致 20 分钟 ctx 集体到期，
+        # 日志表现为上百个 block 同时报 context deadline exceeded。
         # 实测 llama-server 在 prompt+max_tokens 超过 context 时是「截断 max_tokens」而非报错
         # （context 4096 + max_tokens 8192 → HTTP 200），关掉 thinking 后实际只生成几十 token，
         # 截断无影响。只有 prompt 本身超过 context 才真会报错，单块 3 节点远达不到 16K。
@@ -713,7 +716,7 @@ jobs:
             -m /tmp/compact.gguf \
             --host 127.0.0.1 --port "$COMPACT_PORT" \
             -a aixcompact-4b \
-            -t 4 -fa 1 -c 16384 -np 1 \
+            -t 4 -fa 1 -c 32768 -np 2 \
             --reasoning-budget 0 \
             --no-webui \
             > /tmp/compact-server.log 2>&1 &
