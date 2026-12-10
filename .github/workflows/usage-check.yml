@@ -1,0 +1,23 @@
+name: usage-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  u:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 查 llm_usage 最近记录
+        env:
+          DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq postgresql-client-18 >/dev/null 2>&1
+          echo "=== llm_usage 字段 ==="
+          psql "$DSN" -Atc "select string_agg(column_name,', ' order by ordinal_position) from information_schema.columns where table_name='llm_usage'" 2>&1 | head -2
+          echo "=== 最近 20 分钟按模型聚合 ==="
+          psql "$DSN" -Atc "select model||' | calls='||count(*)||' | in='||coalesce(sum(input_tokens),0)||' | out='||coalesce(sum(output_tokens),0)||' | last='||max(created_at) from llm_usage where created_at > now() - interval '20 minutes' group by model order by count(*) desc" 2>&1 | head -10
