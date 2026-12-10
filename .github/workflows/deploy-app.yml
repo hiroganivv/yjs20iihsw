@@ -668,6 +668,11 @@ jobs:
           echo "✓ 数据库写权限正常"
 
       - name: Start app
+        # vulnintel 的 GHSA 同步读 GITHUB_TOKEN：匿名只有 60 req/h 且按出口 IP 计量，
+        # runner IP 每次都变 → 频繁 403。注入 PAT 后配额升到 5000/h 且按账号计量，
+        # 与 IP 无关。注意用独立 Secret 名，避免覆盖 gh CLI 用的内置 GITHUB_TOKEN。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_API_TOKEN }}
         run: |
           set -euo pipefail
           # 删除旧自签证书，让 app 用打过补丁的源码重新签发 CN=net Local CA
