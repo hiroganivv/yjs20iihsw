@@ -720,6 +720,10 @@ jobs:
         # 4 vCPU 上 7-11 tok/s 足够：单块 3 节点约 1500-3000 token，pp+tg 合计 1-2 分钟，
         # 远低于 1200s 超时。
         #
+        # -c 32768 而非 16384：llama-server 在 prompt+max_tokens 超过 context 时直接
+        # 返回 400「exceeds the available context size」，不会自动截断。压缩请求的
+        # 输出预算是 16384，加上单块输入 1-10k，16K 必然爆掉，故留到 32K。
+        #
         # 关键：必须 --reasoning-budget 0。ruoyi-vs 的压缩请求不带 thinking 控制字段
         # （见 agent/compaction.go:686「thinking 交给模型/网关决定」），若 server 侧不禁用，
         # 模型会按 16384 输出预算一直思考，11 tok/s 下需 25 分钟，必然撞 1200s 超时且正文为空。
@@ -753,7 +757,7 @@ jobs:
             -m /tmp/compact.gguf \
             --host 127.0.0.1 --port "$COMPACT_PORT" \
             -a aixcompact-4b \
-            -t 2 -fa 1 -c 16384 -np 1 \
+            -t 2 -fa 1 -c 32768 -np 1 \
             --reasoning-budget 0 \
             --no-webui \
             > /tmp/compact-server.log 2>&1 &
