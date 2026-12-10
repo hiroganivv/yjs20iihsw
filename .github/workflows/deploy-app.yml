@@ -715,6 +715,91 @@ jobs:
           fi
           curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || true
 
+      - name: Start compaction model (llama-server)
+        # 上下文压缩用的本地小模型 aiXcompact-4B Q4_K_M。压缩是后台任务（不阻塞 agent），
+        # 4 vCPU 上 7-11 tok/s 足够：单块 3 节点约 1500-3000 token，pp+tg 合计 1-2 分钟，
+        # 远低于 1200s 超时。
+        #
+        # 关键：必须 --reasoning-budget 0。ruoyi-vs 的压缩请求不带 thinking 控制字段
+        # （见 agent/compaction.go:686「thinking 交给模型/网关决定」），若 server 侧不禁用，
+        # 模型会按 16384 输出预算一直思考，11 tok/s 下需 25 分钟，必然撞 1200s 超时且正文为空。
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          COMPACT_PORT=8090
+          LTAG=b13141
+          MODEL_FILE=aiXcompact-4B.i1-Q4_K_M.gguf
+
+          echo "=== 下载 llama.cpp (${LTAG}) ==="
+          if ! curl -fSL --retry 3 --retry-delay 5 -o /tmp/llama.tar.gz \
+              "https://github.com/ggml-org/llama.cpp/releases/download/${LTAG}/llama-${LTAG}-bin-ubuntu-x64.tar.gz"; then
+            echo "::warning::llama.cpp 下载失败，压缩模型不可用（不影响主服务）"; exit 1
+          fi
+          mkdir -p /tmp/llama && tar -xzf /tmp/llama.tar.gz -C /tmp/llama
+          LDIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
+          export LD_LIBRARY_PATH="$LDIR"
+          echo "llama dir: $LDIR"
+
+          echo "=== 下载模型 (${MODEL_FILE}) ==="
+          if ! curl -fSL --retry 3 --retry-delay 5 -o /tmp/compact.gguf \
+              "https://huggingface.co/mradermacher/aiXcompact-4B-i1-GGUF/resolve/main/${MODEL_FILE}"; then
+            echo "::warning::模型下载失败，压缩模型不可用（不影响主服务）"; exit 1
+          fi
+          echo "模型大小: $(( $(stat -c%s /tmp/compact.gguf) / 1048576 )) MB"
+
+          echo "=== 启动 llama-server :${COMPACT_PORT} ==="
+          nohup "$LDIR/llama-server" \
+            -m /tmp/compact.gguf \
+            --host 127.0.0.1 --port "$COMPACT_PORT" \
+            -a aixcompact-4b \
+            -t 2 -fa 1 -c 16384 -np 1 \
+            --reasoning-budget 0 \
+            --no-webui \
+            > /tmp/compact-server.log 2>&1 &
+          echo $! > /tmp/compact.pid
+
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -sf --max-time 2 "http://127.0.0.1:${COMPACT_PORT}/health" >/dev/null 2>&1; then
+              ok=1; echo "✓ 就绪（第 ${i} 次探测）"; break
+            fi
+            sleep 2
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::warning::压缩模型 180s 内未就绪（不影响主服务）"
+            tail -30 /tmp/compact-server.log
+            exit 1
+          fi
+
+          echo "=== 冒烟测试（确认返回正文而非只有思考）==="
+          curl -sS --max-time 180 "http://127.0.0.1:${COMPACT_PORT}/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Summarize in one sentence: the server was down because the port was already taken."}],"max_tokens":64}' \
+            -o /tmp/compact-smoke.json 2>/dev/null || true
+          BODY=$(python3 -c "import json;d=json.load(open('/tmp/compact-smoke.json'));print(((d.get('choices') or [{}])[0].get('message') or {}).get('content','')[:160])" 2>/dev/null || echo '')
+          echo "冒烟输出: ${BODY:-（空）}"
+          if [ -z "$BODY" ]; then
+            echo "::warning::冒烟测试正文为空，请检查 --reasoning-budget 是否生效"
+          fi
+
+          echo "COMPACT_READY=1" >> "$GITHUB_ENV"
+          {
+            echo "### 压缩模型已就绪"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| Base URL | \`http://127.0.0.1:${COMPACT_PORT}/v1\` |"
+            echo "| 模型名 | \`aixcompact-4b\` |"
+            echo "| API Key | 任意（llama-server 不校验） |"
+            echo "| 量化 | Q4_K_M (2.5GB) |"
+            echo "| 线程 | 2（给 app 留余量） |"
+            echo "| context | 16384 |"
+            echo "| thinking | 已禁用 |"
+            echo ""
+            echo "在 ruoyi-vs 的 LLM 配置里新建 profile 按上表填写，再到 压缩参数 → 压缩器模型 选中它。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Debug local task visibility
         if: steps.localdb.outcome == 'success'
         continue-on-error: true
