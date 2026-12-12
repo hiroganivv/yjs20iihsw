@@ -1,0 +1,25 @@
+name: usage-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  u:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 查 llm_usage
+        env:
+          DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq postgresql-client-18 >/dev/null 2>&1
+          echo "=== 最近 60 分钟 按模型+状态 ==="
+          psql "$DSN" -Atc "select model||' | status='||coalesce(status,'-')||' | calls='||count(*)||' | in='||coalesce(sum(input_tokens),0)||' | out='||coalesce(sum(output_tokens),0)||' | avg_ms='||coalesce(round(avg(latency_ms)),0)||' | last='||max(ts) from llm_usage where ts > now() - interval '60 minutes' group by model, status order by count(*) desc" 2>&1 | head -12
+          echo "=== aixcompact 最近 8 条明细 ==="
+          psql "$DSN" -Atc "select to_char(ts,'HH24:MI:SS')||' | '||coalesce(status,'-')||' | in='||coalesce(input_tokens,0)||' out='||coalesce(output_tokens,0)||' | '||coalesce(latency_ms,0)||'ms' from llm_usage where model ilike '%aixcompact%' order by ts desc limit 8" 2>&1 | head -10
+          echo "=== aixcompact 近 60 分钟 成败计数 ==="
+          psql "$DSN" -Atc "select coalesce(status,'-')||': '||count(*) from llm_usage where model ilike '%aixcompact%' and ts > now() - interval '60 minutes' group by status" 2>&1 | head -5
