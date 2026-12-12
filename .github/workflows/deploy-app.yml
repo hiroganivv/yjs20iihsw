@@ -706,6 +706,7 @@ jobs:
           LDIR=$(find /tmp/llama -maxdepth 1 -mindepth 1 -type d | head -1)
           export LD_LIBRARY_PATH="$LDIR"
           echo "llama dir: $LDIR"
+          echo "LLAMA_DIR=$LDIR" >> "$GITHUB_ENV"
 
           echo "=== 下载模型 (${MODEL_FILE}) ==="
           if ! curl -fSL --retry 3 --retry-delay 5 -o /tmp/compact.gguf \
@@ -732,21 +733,6 @@ jobs:
             --no-webui \
             > /tmp/compact-server.log 2>&1 &
           echo $! > /tmp/compact.pid
-
-          # 保护 2：后台监控 RSS，超过 8GB 立即杀掉 server，宁可没有压缩也不能丢 runner。
-          (
-            while sleep 30; do
-              P=$(cat /tmp/compact.pid 2>/dev/null || echo "")
-              [ -z "$P" ] && break
-              RSS=$(ps -o rss= -p "$P" 2>/dev/null | tr -d ' ')
-              [ -z "$RSS" ] && break
-              if [ "$RSS" -gt 8388608 ]; then
-                echo "::warning::llama-server RSS $((RSS/1024))MB 超 8GB，强制停止以保护 runner"
-                kill -9 "$P" 2>/dev/null || true
-                break
-              fi
-            done
-          ) &
 
           ok=0
           for i in $(seq 1 90); do
@@ -1120,6 +1106,23 @@ jobs:
               nohup /tmp/app-bin -addr "${APP_ADDR}" -data "${APP_DATA_DIR}" \
                 $RP >> /tmp/app-server.log 2>&1 &
               echo $! > /tmp/app.pid
+            fi
+            # 压缩 server：16GB runner 上内核 OOM killer 会挑 RSS 最大的 llama-server 下手，
+            # 进程会无声消失（annotations 无 warning），app 侧表现为 8090 connection refused。
+            # 这里与 app/frpc 同款巡检，挂了就拉起，压缩能力自愈。
+            if [ -f /tmp/compact.gguf ] && [ -x "${LLAMA_DIR:-}/llama-server" ]; then
+              if ! kill -0 "$(cat /tmp/compact.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+                echo "[$(date +%T)] 压缩 server 不在，重启"
+                LD_LIBRARY_PATH="${LLAMA_DIR}" nohup "${LLAMA_DIR}/llama-server" \
+                  -m /tmp/compact.gguf \
+                  --host 127.0.0.1 --port 8090 \
+                  -a aixcompact-4b \
+                  -t 2 -fa 1 -c 16384 -np 2 \
+                  --reasoning-budget 0 \
+                  --no-webui \
+                  >> /tmp/compact-server.log 2>&1 &
+                echo $! > /tmp/compact.pid
+              fi
             fi
             edge=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || echo 000)
             echo "[$(date +%T)] 心跳 #${n} health=${edge} frp=$(pgrep -fc 'frpc -c /tmp/frpc.toml' || true) app=$(pgrep -fc app-bin || true)"
