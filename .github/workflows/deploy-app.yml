@@ -1075,8 +1075,35 @@ jobs:
           exit 1
 
       - name: Serve with keepalive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
+          # 交接退位：successor 不 cancel 老轮（为了无缝），老轮必须自己让位，
+          # 否则两轮各跑一套 PG+app+llama，16GB runner 必然 OOM 失联。
+          # 判据：存在比自己更新的 run，且它已越过 Start app 步骤（说明新服务已就绪），
+          # 老轮再守 60 秒确认稳定后主动退出，把端口让给 successor。
+          MY_ID=${GITHUB_RUN_ID}
+          RETIRE_COUNT=0
+          check_successor() {
+            # 只有当更新的 run 已经跑过 Start app 步骤（conclusion=success）才认为它接管了。
+            # 刚创建、还在 build 的 successor 不算——否则老轮提前退位会留下空窗。
+            local ready
+            ready=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=30" \
+              --jq "[.workflow_runs[] | select(.id > ${MY_ID}) | .id] | map(tostring) | join(\",\")" 2>/dev/null || echo "")
+            [ -z "$ready" ] && return 0
+            local rid
+            for rid in ${ready//,/ }; do
+              local started
+              started=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs" \
+                --jq "[.jobs[0].steps[] | select(.name=='Start app' and .conclusion=='success')] | length" 2>/dev/null || echo 0)
+              if [ "${started:-0}" -gt 0 ]; then
+                echo "[$(date +%T)] successor run ${rid} 已完成 Start app，可交接"
+                return 1
+              fi
+            done
+            return 0
+          }
           # 实时备份：每 3 分钟把数据库快照 + 证据文件推到私有 backup 仓库。
           # 后台异步执行，不阻塞心跳（app/frp 崩了要能立刻重启）。
           started=$(date +%s)
@@ -1126,6 +1153,23 @@ jobs:
             fi
             edge=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 "http://127.0.0.1:${APP_LOCAL_PORT}/api/health" || echo 000)
             echo "[$(date +%T)] 心跳 #${n} health=${edge} frp=$(pgrep -fc 'frpc -c /tmp/frpc.toml' || true) app=$(pgrep -fc app-bin || true)"
+
+            # 检测是否有更新的 successor 已经起来；连续 2 次（60 秒）确认后主动退位。
+            if ! check_successor; then
+              RETIRE_COUNT=$((RETIRE_COUNT+1))
+              echo "[$(date +%T)] 检测到更新的 successor，退位倒计时 $((2-RETIRE_COUNT))"
+              if [ "$RETIRE_COUNT" -ge 2 ]; then
+                echo "[$(date +%T)] successor 已接管，老轮主动退出，释放 PG/app/llama-server 内存"
+                # 主动停掉本轮的进程，避免与 successor 争抢 16GB 内存。
+                for pf in /tmp/compact.pid /tmp/app.pid /tmp/frpc.pid /tmp/proxycat.pid; do
+                  [ -f "$pf" ] && kill -TERM "$(cat "$pf" 2>/dev/null || echo 0)" 2>/dev/null || true
+                done
+                docker stop ruoyi-local-pg 2>/dev/null || true
+                break
+              fi
+            else
+              RETIRE_COUNT=0
+            fi
             sleep 30
           done
         timeout-minutes: 340
